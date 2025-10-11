@@ -517,3 +517,78 @@ class ZoneStatus:
             is_active=bool(data.get("IsActive", False)),
             bypassed=bool(data.get("Bypassed", False)),
         )
+
+
+@dataclass(frozen=True)
+class AccountProfile:
+    """Basic account profile details."""
+
+    first_name: str
+    last_name: str
+    email: str
+    email_confirmed: bool
+    phone_number: str | None
+    phone_number_confirmed: bool
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> AccountProfile:
+        """Return an AccountProfile parsed from an API payload."""
+        return AccountProfile(
+            first_name=str(data.get("FirstName", "")),
+            last_name=str(data.get("LastName", "")),
+            email=str(data.get("Email", "")),
+            email_confirmed=bool(data.get("EmailConfirmed", False)),
+            phone_number=data.get("PhoneNumber"),
+            phone_number_confirmed=bool(data.get("PhoneNumberConfirmed", False)),
+        )
+
+
+@dataclass(frozen=True)
+@dataclass(frozen=True)
+class ComStatus:
+    """Communication module status and metrics."""
+
+    ac_fail: bool
+    inputs: list[bool]
+    outputs: list[bool]
+    system_voltage: str | None
+    version_number: str | None
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> ComStatus:
+        """Return a ComStatus parsed from an API payload."""
+        return ComStatus(
+            ac_fail=bool(data.get("AcFail", False)),
+            inputs=list(data.get("Inputs", []) or []),
+            outputs=list(data.get("Outputs", []) or []),
+            system_voltage=data.get("SystemVoltage"),
+            version_number=data.get("VersionNumber"),
+        )
+
+
+@dataclass(frozen=True)
+class AppVersionInfo:
+    """Application version metadata."""
+
+    live_version: str
+    beta_version: str
+    force_update_version: str
+    terms_version: str | None
+    privacy_version: str | None
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> AppVersionInfo:
+        """Return AppVersionInfo parsed from an API payload."""
+        return AppVersionInfo(
+            live_version=str(data.get("LiveVersion", "")),
+            beta_version=str(data.get("BetaVersion", "")),
+            force_update_version=str(data.get("ForceUpdateVersion", "")),
+            terms_version=(
+                str(data["TermsVersion"]) if data.get("TermsVersion") is not None else None
+            ),
+            privacy_version=(
+                str(data["PrivacyVersion"])
+                if data.get("PrivacyVersion") is not None
+                else None
+            ),
+        )

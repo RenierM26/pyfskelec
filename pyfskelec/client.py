@@ -16,6 +16,7 @@ import json
 import logging
 import time
 from typing import Any
+import uuid
 
 import requests
 
@@ -29,9 +30,12 @@ from .const import (
 )
 from .exceptions import ArmMEAuthError, ArmMERequestError
 from .models import (
+    AccountProfile,
     ApiFailure,
+    AppVersionInfo,
     CompanyInfo,
     ComSettingStatus,
+    ComStatus,
     DeviceCapability,
     DeviceOpenInfo,
     DeviceProperties,
@@ -44,6 +48,11 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def new_session_id() -> str:
+    """Return a UUIDv1 string matching the mobile app's session id format."""
+    return str(uuid.uuid1())
 
 
 class ArmMEClient:
@@ -278,6 +287,40 @@ class ArmMEClient:
         data = self.get_json(f"/api/company/GetCompanyInfoForDevice/{int(device_id)}")
         return CompanyInfo.from_json(data)
 
+    def get_account_profile(self) -> AccountProfile:
+        """GET /api/Account/Profile for the authenticated user."""
+        data = self.get_json("/api/Account/Profile")
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected account profile payload: {data!r}")
+        return AccountProfile.from_json(data)
+
+    def get_com_status(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        rep: int = 0,
+        session_id: str,
+    ) -> ComStatus:
+        """GET /api/AlarmSystem/ComStatus for current session."""
+        path = (
+            f"/api/AlarmSystem/ComStatus/{int(device_type_id)}/{int(device_id)}/"
+            f"{self.client_id}/{int(rep)}/{session_id}"
+        )
+        data = self.get_json(path)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected ComStatus payload: {data!r}")
+        return ComStatus.from_json(data)
+
+    def get_app_versions(self) -> AppVersionInfo:
+        """GET /api/Maintenance/AllAppVersions/{client_id}."""
+        path = f"/api/Maintenance/AllAppVersions/{self.client_id}"
+        data = self.get_json(path)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected maintenance payload: {data!r}")
+        return AppVersionInfo.from_json(data)
+
     # ---------- Domain: push ----------
 
     def register_phone(self, mobile_device_id: str, fcm_token: str) -> OperationResult:
@@ -403,6 +446,31 @@ class ArmMEClient:
 
     # ---------- Convenience helpers ----------
 
+    def start_session(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        app_version: str = DEFAULT_APP_VERSION,
+        longitude: float | None = None,
+        latitude: float | None = None,
+        accuracy: float | None = None,
+        session_id: str | None = None,
+    ) -> tuple[str, DeviceOpenInfo]:
+        """Open a connection and return a fresh session id with open info."""
+        sid = session_id or new_session_id()
+        open_info = self.open_connection(
+            device_id=device.device_id,
+            device_type_id=device.device_type_id,
+            panel_code=panel_code,
+            app_version=app_version,
+            longitude=longitude,
+            latitude=latitude,
+            accuracy=accuracy,
+        )
+        return sid, open_info
+
+
     @staticmethod
     def map_zone_status_to_names(
         zone_status: Iterable[ZoneStatus],
@@ -422,15 +490,15 @@ class ArmMEClient:
         *,
         partition: int = 1,
         app_version: str = DEFAULT_APP_VERSION,
-        session_id: str = "YOUR_SESSION_GUID",
+        session_id: str | None = None,
     ) -> None:
         """Minimal polling example: open → fetch → print → close."""
         logger.info("Opening connection for device %s", device.device_id)
-        self.open_connection(
-            device_id=device.device_id,
-            device_type_id=device.device_type_id,
-            panel_code=panel_code,
+        session_id, _ = self.start_session(
+            device,
+            panel_code,
             app_version=app_version,
+            session_id=session_id,
         )
 
         props = self.get_device_properties(device.device_id)
@@ -449,12 +517,26 @@ class ArmMEClient:
         else:
             logger.warning("Zone status failure detected, attempting reconnection")
             self.close_connection(device.device_id)
-            self.open_connection(
-                device.device_id,
-                device.device_type_id,
+            session_id, _ = self.start_session(
+                device,
                 panel_code,
                 app_version=app_version,
             )
+
+        com_status = self.get_com_status(
+            device.device_type_id,
+            device.device_id,
+            panel_code,
+            session_id=session_id,
+        )
+        logger.info(
+            "Com status: ac_fail=%s voltage=%s version=%s inputs=%s outputs=%s",
+            com_status.ac_fail,
+            com_status.system_voltage,
+            com_status.version_number,
+            com_status.inputs,
+            com_status.outputs,
+        )
 
         partitions = self.partition_status_all(
             device.device_type_id,
