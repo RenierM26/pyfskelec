@@ -1,5 +1,7 @@
 # pyfskelec
 
+![Upload Python Package](https://github.com/RenierM26/pyfskelec/workflows/Upload%20Python%20Package/badge.svg)
+
 Minimal Python client for ArmME / MiFalcon alarm systems, reverse-engineered from the official mobile application. It is designed for experimentation, diagnostics, and integrations such as Home Assistant custom components.
 
 > ⚠️ This project is not affiliated with or endorsed by the ArmME / MiFalcon vendor. Use at your own risk and abide by the terms of service of the cloud API.
