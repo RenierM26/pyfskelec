@@ -19,6 +19,14 @@ from typing import Any
 
 import requests
 
+from .const import (
+    DEFAULT_APP_VERSION,
+    DEFAULT_BASE_URL,
+    DEFAULT_CLIENT_ID,
+    DEFAULT_CLIENT_SECRET,
+    DEFAULT_TIMEOUT,
+    DEFAULT_USER_AGENT,
+)
 from .exceptions import ArmMEAuthError, ArmMERequestError
 from .models import (
     ApiFailure,
@@ -48,13 +56,13 @@ class ArmMEClient:
 
     def __init__(
         self,
-        base_url: str = "https://api.srnservices.net",
+        base_url: str = DEFAULT_BASE_URL,
         *,
-        client_id: str = "android_mirhino",
-        client_secret: str,
+        client_id: str = DEFAULT_CLIENT_ID,
+        client_secret: str = DEFAULT_CLIENT_SECRET,
         session: requests.Session | None = None,
-        user_agent: str | None = "Dart/3.2 (dart:io)",
-        timeout: float = 20.0,
+        user_agent: str | None = DEFAULT_USER_AGENT,
+        timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         """Initialize the ArmME client session."""
         self.base = base_url.rstrip("/")
@@ -413,7 +421,7 @@ class ArmMEClient:
         panel_code: str,
         *,
         partition: int = 1,
-        app_version: str = "5.2.3|1417",
+        app_version: str = DEFAULT_APP_VERSION,
         session_id: str = "YOUR_SESSION_GUID",
     ) -> None:
         """Minimal polling example: open → fetch → print → close."""
