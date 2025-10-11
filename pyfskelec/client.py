@@ -11,7 +11,9 @@ Features:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
+import logging
 import time
 from typing import Any
 
@@ -33,9 +35,7 @@ from .models import (
     ZoneStatus,
 )
 
-# =========================
-# Client
-# =========================
+logger = logging.getLogger(__name__)
 
 
 class ArmMEClient:
@@ -63,7 +63,6 @@ class ArmMEClient:
         self.s = session or requests.Session()
         self.timeout = timeout
 
-        # Mirror app defaults
         if user_agent:
             self.s.headers["User-Agent"] = user_agent
         self.s.headers.setdefault("Accept", "application/json")
@@ -74,7 +73,11 @@ class ArmMEClient:
     # ---------- Auth ----------
 
     def login_password(
-        self, username: str, password: str, *, scope: str | None = None
+        self,
+        username: str,
+        password: str,
+        *,
+        scope: str | None = None,
     ) -> TokenBundle:
         """POST /Token with grant_type=password (+ client_id/client_secret)."""
         url = f"{self.base}/Token"
@@ -88,13 +91,12 @@ class ArmMEClient:
         if scope:
             form["scope"] = scope
 
-        r = self.s.post(url, data=form, timeout=self.timeout)
-        if r.status_code != 200:
-            raise ArmMEAuthError(f"Login failed {r.status_code}: {r.text}")
+        response = self.s.post(url, data=form, timeout=self.timeout)
+        self._ensure_status(response, "POST", url)
 
-        tb = TokenBundle.from_json(r.json())
-        self._install_token(tb)
-        return tb
+        token_bundle = TokenBundle.from_json(response.json())
+        self._install_token(token_bundle)
+        return token_bundle
 
     def refresh(self) -> TokenBundle:
         """POST /Token with grant_type=refresh_token."""
@@ -108,21 +110,19 @@ class ArmMEClient:
             "client_id": self.client_id,
             "client_secret": self.client_secret,
         }
-        r = self.s.post(url, data=form, timeout=self.timeout)
-        if r.status_code != 200:
-            raise ArmMEAuthError(f"Refresh failed {r.status_code}: {r.text}")
+        response = self.s.post(url, data=form, timeout=self.timeout)
+        self._ensure_status(response, "POST", url)
 
-        tb = TokenBundle.from_json(r.json())
-        if not tb.refresh_token and self._token.refresh_token:
-            tb.refresh_token = self._token.refresh_token
-        self._install_token(tb)
-        return tb
+        token_bundle = TokenBundle.from_json(response.json())
+        if not token_bundle.refresh_token and self._token.refresh_token:
+            token_bundle.refresh_token = self._token.refresh_token
+        self._install_token(token_bundle)
+        return token_bundle
 
-    def _install_token(self, tb: TokenBundle) -> None:
-        self._token = tb
-        self.s.headers["Authorization"] = f"Bearer {tb.access_token}"
-        # Refresh slightly early
-        self._exp_ts = time.time() + int(tb.expires_in) - 30
+    def _install_token(self, bundle: TokenBundle) -> None:
+        self._token = bundle
+        self.s.headers["Authorization"] = f"Bearer {bundle.access_token}"
+        self._exp_ts = time.time() + int(bundle.expires_in) - 30
 
     def _ensure_token(self) -> None:
         if not self._token:
@@ -145,26 +145,24 @@ class ArmMEClient:
     ) -> requests.Response:
         """Perform an authenticated request with optional 401 retry."""
         self._ensure_token()
-        r = self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
+        response = self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
         if (
-            r.status_code == 401
+            response.status_code == 401
             and retry_on_401
             and self._token
             and self._token.refresh_token
         ):
+            logger.debug("401 encountered, attempting token refresh")
             self.refresh()
-            r = self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
-        if r.status_code == 200:
-            return r
-
-        error_detail = self._format_error_detail(r)
-        if r.status_code == 409:
-            raise ArmMERequestError(
-                f"{method.upper()} {path} -> 409 Conflict: {error_detail}"
+            response = self.s.request(
+                method,
+                self._url(path),
+                timeout=self.timeout,
+                **kwargs,
             )
-        raise ArmMERequestError(
-            f"{method.upper()} {path} -> {r.status_code}: {error_detail}"
-        )
+
+        self._ensure_status(response, method, path)
+        return response
 
     def get(self, path: str, **kwargs: Any) -> requests.Response:
         """Issue a GET request using the authenticated session."""
@@ -188,28 +186,45 @@ class ArmMEClient:
 
     def post_json(self, path: str, payload: Any, **kwargs: Any) -> Any:
         """POST JSON payload and return decoded response."""
-        hdrs = kwargs.pop("headers", {})
-        hdrs = {"Content-Type": "application/json", **hdrs}
-        return self.post(path, json=payload, headers=hdrs, **kwargs).json()
+        headers = kwargs.pop("headers", {})
+        headers = {"Content-Type": "application/json", **headers}
+        return self.post(path, json=payload, headers=headers, **kwargs).json()
+
+    def _ensure_status(
+        self,
+        response: requests.Response,
+        method: str,
+        path: str,
+    ) -> None:
+        """Ensure the response status is 200; raise on error."""
+        if response.status_code == 200:
+            return
+
+        detail = self._format_error_detail(response)
+        if response.status_code == 409:
+            raise ArmMERequestError(
+                f"{method.upper()} {path} -> 409 Conflict: {detail}"
+            )
+
+        raise ArmMERequestError(f"{method.upper()} {path} -> {response.status_code}: {detail}")
 
     @staticmethod
     def _format_error_detail(response: requests.Response) -> str:
         """Extract a human-readable error description from a response."""
         try:
-            data = response.json()
+            payload = response.json()
         except ValueError:
             text = response.text.strip()
             return text or "<empty response>"
 
-        if isinstance(data, dict):
+        if isinstance(payload, dict):
             for key in ("Message", "message", "error_description", "error", "detail"):
-                value = data.get(key)
+                value = payload.get(key)
                 if value:
                     return str(value)
-            # Fall back to compact JSON representation
-            return json.dumps(data, ensure_ascii=False)
+            return json.dumps(payload, ensure_ascii=False)
 
-        return json.dumps(data, ensure_ascii=False)
+        return json.dumps(payload, ensure_ascii=False)
 
     # ---------- Domain: devices & config ----------
 
@@ -218,22 +233,23 @@ class ArmMEClient:
         data = self.get_json(f"/api/mydevices/list/{self.client_id}")
         if not isinstance(data, list):
             raise ArmMERequestError(f"Unexpected device list payload: {data!r}")
-        return [DeviceSummary.from_json(d) for d in data]
+        return [DeviceSummary.from_json(item) for item in data]
+
+    def _find_device(self, predicate: Any) -> DeviceSummary | None:
+        for device in self.list_devices():
+            if predicate(device):
+                return device
+        return None
 
     def get_device_by_serial(self, serial_no: str) -> DeviceSummary | None:
         """Return the first device matching the provided serial number."""
-        serial_no = str(serial_no)
-        for dev in self.list_devices():
-            if dev.serial_no == serial_no:
-                return dev
-        return None
+        serial = str(serial_no)
+        return self._find_device(lambda device: device.serial_no == serial)
 
     def get_device_by_id(self, device_id: int) -> DeviceSummary | None:
         """Return the first device matching the provided numeric identifier."""
-        for dev in self.list_devices():
-            if dev.device_id == device_id:
-                return dev
-        return None
+        ident = int(device_id)
+        return self._find_device(lambda device: device.device_id == ident)
 
     def get_device_capability(self, device_id: int) -> DeviceCapability:
         """GET /api/AlarmPanelConfig/GetDeviceCapability/{client_id}/{device_id}."""
@@ -255,17 +271,19 @@ class ArmMEClient:
         return CompanyInfo.from_json(data)
 
     # ---------- Domain: push ----------
+
     def register_phone(self, mobile_device_id: str, fcm_token: str) -> OperationResult:
         """POST /api/Push/RegisterPhone with MobileDeviceId, Token, MobileClientId."""
-        body = {
+        payload = {
             "MobileDeviceId": mobile_device_id,
             "Token": fcm_token,
             "MobileClientId": self.client_id,
         }
-        data = self.post_json("/api/Push/RegisterPhone", payload=body)
+        data = self.post_json("/api/Push/RegisterPhone", payload=payload)
         return OperationResult.from_json(data)
 
     # ---------- Domain: device connection ----------
+
     def ping_device(self, device_id: int) -> PingResult:
         """GET /api/DeviceConnection/ping/{device_id}."""
         data = self.get_json(f"/api/DeviceConnection/ping/{int(device_id)}")
@@ -277,40 +295,41 @@ class ArmMEClient:
         device_type_id: int,
         panel_code: str,
         *,
-        app_version: str | None = None,  # e.g. "5.2.3|1417"
+        app_version: str | None = None,
         longitude: float | None = None,
         latitude: float | None = None,
         accuracy: float | None = None,
     ) -> DeviceOpenInfo:
         """POST /api/DeviceConnection/Open with optional version and geo metadata."""
-        body: dict[str, Any] = {
+        payload: dict[str, Any] = {
             "deviceId": int(device_id),
             "deviceTypeId": int(device_type_id),
             "PanelCode": panel_code,
             "MobileClientId": self.client_id,
         }
         if app_version:
-            body["data"] = json.dumps({"appVersion": app_version})
+            payload["data"] = json.dumps({"appVersion": app_version})
         if longitude is not None:
-            body["Longitude"] = float(longitude)
+            payload["Longitude"] = float(longitude)
         if latitude is not None:
-            body["Latitude"] = float(latitude)
+            payload["Latitude"] = float(latitude)
         if accuracy is not None:
-            body["Accuracy"] = float(accuracy)
+            payload["Accuracy"] = float(accuracy)
 
-        data = self.post_json("/api/DeviceConnection/Open", payload=body)
+        data = self.post_json("/api/DeviceConnection/Open", payload=payload)
         return DeviceOpenInfo.from_json(data)
 
     def close_connection(self, device_id: int) -> OperationResult:
         """POST /api/DeviceConnection/Close."""
-        body = {
+        payload = {
             "deviceId": int(device_id),
             "MobileClientId": self.client_id,
         }
-        data = self.post_json("/api/DeviceConnection/Close", payload=body)
+        data = self.post_json("/api/DeviceConnection/Close", payload=payload)
         return OperationResult.from_json(data)
 
     # ---------- Domain: alarm system ----------
+
     def com_settings_status(
         self,
         device_id: int,
@@ -320,19 +339,19 @@ class ArmMEClient:
         rep: int = 0,
     ) -> list[ComSettingStatus]:
         """POST /api/AlarmSystem/ComSettingsStatus."""
-        body = {
+        payload = {
             "DeviceId": int(device_id),
             "DeviceTypeId": int(device_type_id),
             "MobileClientId": self.client_id,
             "Rep": int(rep),
             "SessionId": session_id,
         }
-        data = self.post_json("/api/AlarmSystem/ComSettingsStatus", payload=body)
+        data = self.post_json("/api/AlarmSystem/ComSettingsStatus", payload=payload)
         if not isinstance(data, list):
             raise ArmMERequestError(
                 f"Unexpected payload for ComSettingsStatus: {data!r}"
             )
-        return [ComSettingStatus.from_json(x) for x in data]
+        return [ComSettingStatus.from_json(item) for item in data]
 
     def partition_status_all(
         self,
@@ -344,10 +363,14 @@ class ArmMEClient:
         rep: int = 0,
     ) -> list[PartitionStatus] | ApiFailure:
         """GET partition status for all partitions or return the failure payload."""
-        path = f"/api/AlarmSystem/PartitionStatusAll/{int(device_type_id)}/{int(device_id)}/{panel_code}/{self.client_id}/{int(rep)}/{session_id}"
+        path = (
+            f"/api/AlarmSystem/PartitionStatusAll/"
+            f"{int(device_type_id)}/{int(device_id)}/{panel_code}/"
+            f"{self.client_id}/{int(rep)}/{session_id}"
+        )
         data = self.get_json(path)
         if isinstance(data, list):
-            return [PartitionStatus.from_json(x) for x in data]
+            return [PartitionStatus.from_json(item) for item in data]
         return ApiFailure.from_json(data)
 
     def zone_status(
@@ -361,8 +384,85 @@ class ArmMEClient:
         rep: int = 0,
     ) -> list[ZoneStatus] | ApiFailure:
         """GET zone status or return the failure payload when the API reports error."""
-        path = f"/api/AlarmSystem/ZoneStatus/{int(device_type_id)}/{int(device_id)}/{panel_code}/{int(partition)}/{self.client_id}/{int(rep)}/{session_id}"
+        path = (
+            f"/api/AlarmSystem/ZoneStatus/{int(device_type_id)}/{int(device_id)}/"
+            f"{panel_code}/{int(partition)}/{self.client_id}/{int(rep)}/{session_id}"
+        )
         data = self.get_json(path)
         if isinstance(data, list):
-            return [ZoneStatus.from_json(x) for x in data]
+            return [ZoneStatus.from_json(item) for item in data]
         return ApiFailure.from_json(data)
+
+    # ---------- Convenience helpers ----------
+
+    @staticmethod
+    def map_zone_status_to_names(
+        zone_status: Iterable[ZoneStatus],
+        zone_names: dict[str, str],
+    ) -> list[tuple[str, bool, bool]]:
+        """Return list of (friendly_name, is_active, bypassed) tuples for zones."""
+        named_status: list[tuple[str, bool, bool]] = []
+        for index, status in enumerate(zone_status, start=1):
+            name = zone_names.get(str(index), f"Zone {index}")
+            named_status.append((name, status.is_active, status.bypassed))
+        return named_status
+
+    def poll_loop(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        partition: int = 1,
+        app_version: str = "5.2.3|1417",
+        session_id: str = "YOUR_SESSION_GUID",
+    ) -> None:
+        """Minimal polling example: open → fetch → print → close."""
+        logger.info("Opening connection for device %s", device.device_id)
+        self.open_connection(
+            device_id=device.device_id,
+            device_type_id=device.device_type_id,
+            panel_code=panel_code,
+            app_version=app_version,
+        )
+
+        props = self.get_device_properties(device.device_id)
+        zone_names = props.names.zone_names
+
+        zones = self.zone_status(
+            device.device_type_id,
+            device.device_id,
+            panel_code,
+            partition,
+            session_id=session_id,
+        )
+        if isinstance(zones, list):
+            for name, active, bypassed in self.map_zone_status_to_names(zones, zone_names):
+                logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
+        else:
+            logger.warning("Zone status failure detected, attempting reconnection")
+            self.close_connection(device.device_id)
+            self.open_connection(
+                device.device_id,
+                device.device_type_id,
+                panel_code,
+                app_version=app_version,
+            )
+
+        partitions = self.partition_status_all(
+            device.device_type_id,
+            device.device_id,
+            panel_code,
+            session_id=session_id,
+        )
+        if isinstance(partitions, list):
+            for idx, partition_status in enumerate(partitions, start=1):
+                logger.info(
+                    "Partition %s: away=%s stay=%s alarmed=%s",
+                    idx,
+                    partition_status.away_armed,
+                    partition_status.stay_armed1,
+                    partition_status.alarmed,
+                )
+
+        logger.info("Closing connection for device %s", device.device_id)
+        self.close_connection(device.device_id)
