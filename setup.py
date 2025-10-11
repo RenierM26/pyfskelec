@@ -18,4 +18,7 @@ setuptools.setup(
     install_requires=[
         "requests",
     ],
+    entry_points={
+    'console_scripts': ['pyfskelec = pyfskelec.__main__:main']
+    },
 )
