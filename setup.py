@@ -5,7 +5,7 @@ with open("README.md", "r") as fh:
 
 setuptools.setup(
     name="pyfskelec",
-    version="0.1.1",
+    version="0.1.2",
     description="Unofficial client library for the ArmME / MiFalcon (pyfskelec) API.",
     long_description="Python based API for controlling FSK Electric/Armme alarm panels",
     url="https://github.com/RenierM26/pyfskelec/",
