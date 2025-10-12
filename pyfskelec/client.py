@@ -448,6 +448,179 @@ class ArmMEClient:
             return [ZoneStatus.from_json(item) for item in data]
         return ApiFailure.from_json(data)
 
+    def set_zone_bypass(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        zone: int,
+        bypass: bool,
+        session_id: str,
+        rep: int = 0,
+        longitude: float | None = None,
+        latitude: float | None = None,
+        accuracy: float | None = None,
+    ) -> OperationResult:
+        """POST /api/AlarmSystem/ZoneBypass to toggle bypass state."""
+        payload: dict[str, Any] = {
+            "DeviceTypeId": int(device_type_id),
+            "DeviceId": int(device_id),
+            "PanelCode": panel_code,
+            "Partition": int(partition),
+            "ZoneId": int(zone),
+            "State": bool(bypass),
+            "MobileClientId": self.client_id,
+            "Rep": int(rep),
+            "SessionId": session_id,
+        }
+        if longitude is not None:
+            payload["Longitude"] = float(longitude)
+        if latitude is not None:
+            payload["Latitude"] = float(latitude)
+        if accuracy is not None:
+            payload["Accuracy"] = float(accuracy)
+        data = self.post_json("/api/AlarmSystem/ZoneBypass", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected ZoneBypass payload: {data!r}")
+        return OperationResult.from_json(data)
+
+    def bypass_zone(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        zone: int,
+        session_id: str,
+        rep: int = 0,
+        longitude: float | None = None,
+        latitude: float | None = None,
+        accuracy: float | None = None,
+    ) -> OperationResult:
+        """Convenience wrapper to bypass a single zone."""
+        return self.set_zone_bypass(
+            device_type_id,
+            device_id,
+            panel_code,
+            partition=partition,
+            zone=zone,
+            bypass=True,
+            session_id=session_id,
+            rep=rep,
+            longitude=longitude,
+            latitude=latitude,
+            accuracy=accuracy,
+        )
+
+    def unbypass_zone(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        zone: int,
+        session_id: str,
+        rep: int = 0,
+        longitude: float | None = None,
+        latitude: float | None = None,
+        accuracy: float | None = None,
+    ) -> OperationResult:
+        """Convenience wrapper to restore a zone from bypass."""
+        return self.set_zone_bypass(
+            device_type_id,
+            device_id,
+            panel_code,
+            partition=partition,
+            zone=zone,
+            bypass=False,
+            session_id=session_id,
+            rep=rep,
+            longitude=longitude,
+            latitude=latitude,
+            accuracy=accuracy,
+        )
+
+    def away_arm(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        session_id: str,
+        rep: int = 0,
+    ) -> OperationResult:
+        """POST /api/AlarmSystem/AwayArm to arm the panel in away mode."""
+        payload = {
+            "DeviceTypeId": int(device_type_id),
+            "DeviceId": int(device_id),
+            "PanelCode": panel_code,
+            "MobileClientId": self.client_id,
+            "Partition": int(partition),
+            "Rep": int(rep),
+            "SessionId": session_id,
+        }
+        data = self.post_json("/api/AlarmSystem/AwayArm", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected AwayArm payload: {data!r}")
+        return OperationResult.from_json(data)
+
+    def disarm(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        session_id: str,
+        rep: int = 0,
+    ) -> OperationResult:
+        """POST /api/AlarmSystem/Disarm to disarm the panel."""
+        payload = {
+            "DeviceTypeId": int(device_type_id),
+            "DeviceId": int(device_id),
+            "PanelCode": panel_code,
+            "Partition": int(partition),
+            "MobileClientId": self.client_id,
+            "Rep": int(rep),
+            "SessionId": session_id,
+        }
+        data = self.post_json("/api/AlarmSystem/Disarm", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected Disarm payload: {data!r}")
+        return OperationResult.from_json(data)
+
+    def stay_arm(
+        self,
+        device_type_id: int,
+        device_id: int,
+        panel_code: str,
+        *,
+        partition: int,
+        stay_id: int = 1,
+        session_id: str,
+        rep: int = 0,
+    ) -> OperationResult:
+        """POST /api/AlarmSystem/StayArm to arm the panel in stay mode."""
+        payload = {
+            "DeviceTypeId": int(device_type_id),
+            "DeviceId": int(device_id),
+            "PanelCode": panel_code,
+            "Partition": int(partition),
+            "StayId": int(stay_id),
+            "MobileClientId": self.client_id,
+            "Rep": int(rep),
+            "SessionId": session_id,
+        }
+        data = self.post_json("/api/AlarmSystem/StayArm", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected StayArm payload: {data!r}")
+        return OperationResult.from_json(data)
+
     # ---------- Convenience helpers ----------
 
     def start_session(
