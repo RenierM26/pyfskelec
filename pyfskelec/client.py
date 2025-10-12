@@ -70,7 +70,7 @@ class ArmMEClient:
         client_id: str = DEFAULT_CLIENT_ID,
         client_secret: str = DEFAULT_CLIENT_SECRET,
         session: requests.Session | None = None,
-        user_agent: str | None = DEFAULT_USER_AGENT,
+        user_agent: str = DEFAULT_USER_AGENT,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         """Initialize the ArmME client session."""

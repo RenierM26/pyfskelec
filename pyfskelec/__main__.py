@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, is_dataclass
+from getpass import getpass
 import json
 import logging
 import sys
 from typing import Any
 
 from .client import ArmMEClient
-from .const import DEFAULT_BASE_URL, DEFAULT_CLIENT_ID, DEFAULT_USER_AGENT
+from .const import (
+    DEFAULT_BASE_URL,
+    DEFAULT_CLIENT_ID,
+    DEFAULT_CLIENT_SECRET,
+    DEFAULT_USER_AGENT,
+)
 from .exceptions import ArmMEAuthError, ArmMERequestError
 
 LOGGER = logging.getLogger("pyfskelec.cli")
@@ -20,21 +27,37 @@ def _configure_logging(verbose: bool) -> None:
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
 
+def _normalise(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    if isinstance(value, dict):
+        return {k: _normalise(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_normalise(v) for v in value]
+    return value
+
+
+
 def _print_json(payload: Any) -> None:
-    if isinstance(payload, (dict, list, tuple)):
-        json.dump(payload, sys.stdout, indent=2, ensure_ascii=False)
+    normalised = _normalise(payload)
+    if isinstance(normalised, (dict, list, tuple)):
+        json.dump(normalised, sys.stdout, indent=2, ensure_ascii=False)
         sys.stdout.write("\n")
     else:
-        LOGGER.info("%s", payload)
+        LOGGER.info("%s", normalised)
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Return the CLI argument parser."""
     parser = argparse.ArgumentParser(description="PyFskElec API helper")
     parser.add_argument("email", help="Account email / username")
-    parser.add_argument("password", help="Account password")
     parser.add_argument("serial", nargs="?", help="Panel serial number to target")
-    parser.add_argument("panel_code", nargs="?", help="Panel code for secure actions")
+    parser.add_argument("panel_code", help="Panel code for secure actions")
+    parser.add_argument(
+        "-p",
+        "--password",
+        help="Account password (omit to be prompted)",
+    )
     parser.add_argument(
         "--client-id",
         default=DEFAULT_CLIENT_ID,
@@ -42,8 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--client-secret",
-        default=None,
-        help="OAuth client secret (default: library default)",
+        default=DEFAULT_CLIENT_SECRET,
+        help="OAuth client secret (default: hidden)",
     )
     parser.add_argument(
         "--base-url",
@@ -69,15 +92,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _configure_logging(args.verbose)
 
+    base_url = args.base_url or DEFAULT_BASE_URL
+    client_secret = args.client_secret or DEFAULT_CLIENT_SECRET
+    client_id = args.client_id or DEFAULT_CLIENT_ID
+    user_agent = args.user_agent or DEFAULT_USER_AGENT
     client = ArmMEClient(
-        base_url=args.base_url or DEFAULT_BASE_URL,
-        client_id=args.client_id,
-        client_secret=args.client_secret,
-        user_agent=args.user_agent,
+        base_url=base_url,
+        client_id=client_id,
+        client_secret=client_secret,
+        user_agent=user_agent,
     )
 
     try:
-        client.login_password(args.email, args.password)
+        password = args.password or getpass("Password: ")
+        client.login_password(args.email, password)
         profile = client.get_account_profile()
         LOGGER.info("Authenticated as %s %s", profile.first_name, profile.last_name)
         devices = client.list_devices()
@@ -97,18 +125,11 @@ def main(argv: list[str] | None = None) -> int:
 
         _print_json(target.__dict__)
 
-        if args.panel_code:
-            open_info = client.open_connection(
-                target.device_id,
-                target.device_type_id,
-                args.panel_code,
-            )
-            LOGGER.info(
-                "Opened connection: version=%s serial_state=%s",
-                open_info.version_number,
-                open_info.serial_state,
-            )
-            client.close_connection(target.device_id)
+        LOGGER.info("Polling panel %s", target.serial_no)
+        client.poll_loop(
+            target,
+            args.panel_code,
+        )
 
     except ArmMEAuthError as exc:
         LOGGER.error("Authentication failed: %s", exc)
