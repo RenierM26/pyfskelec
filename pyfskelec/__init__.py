@@ -6,6 +6,7 @@ from .client import ArmMEClient, new_session_id
 from .exceptions import ArmMEAuthError, ArmMEError, ArmMERequestError
 from .models import (
     AccountProfile,
+    AccountSubscriptions,
     ApiFailure,
     AppVersionInfo,
     CompanyInfo,
@@ -13,6 +14,7 @@ from .models import (
     ComStatus,
     DeviceCapability,
     DeviceConfigNames,
+    DeviceNotificationSubscriptions,
     DeviceOpenInfo,
     DeviceProperties,
     DeviceSummary,
@@ -26,6 +28,7 @@ from .models import (
 
 __all__ = [
     "AccountProfile",
+    "AccountSubscriptions",
     "ApiFailure",
     "AppVersionInfo",
     "ArmMEAuthError",
@@ -37,6 +40,7 @@ __all__ = [
     "CompanyInfo",
     "DeviceCapability",
     "DeviceConfigNames",
+    "DeviceNotificationSubscriptions",
     "DeviceOpenInfo",
     "DeviceProperties",
     "DeviceSummary",

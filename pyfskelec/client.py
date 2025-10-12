@@ -31,12 +31,14 @@ from .const import (
 from .exceptions import ArmMEAuthError, ArmMERequestError
 from .models import (
     AccountProfile,
+    AccountSubscriptions,
     ApiFailure,
     AppVersionInfo,
     CompanyInfo,
     ComSettingStatus,
     ComStatus,
     DeviceCapability,
+    DeviceNotificationSubscriptions,
     DeviceOpenInfo,
     DeviceProperties,
     DeviceSummary,
@@ -514,6 +516,117 @@ class ArmMEClient:
             latitude=latitude,
             accuracy=accuracy,
         )
+
+    def get_device_notification_subscriptions(
+        self,
+        device_id: int,
+        mobile_device_id: str,
+        *,
+        fsk_device_id: int | None = None,
+    ) -> DeviceNotificationSubscriptions:
+        """POST /api/Push/GetDeviceNotificationSubscriptions for a device."""
+        payload = {
+            "DeviceId": int(device_id),
+            "FSKDeviceId": int(fsk_device_id or device_id),
+            "MobileDeviceId": mobile_device_id,
+            "MobileClientId": self.client_id,
+        }
+        data = self.post_json(
+            "/api/Push/GetDeviceNotificationSubscriptions", payload=payload
+        )
+        if not isinstance(data, dict):
+            raise ArmMERequestError(
+                f"Unexpected device notification subscriptions payload: {data!r}"
+            )
+        return DeviceNotificationSubscriptions.from_json(data)
+
+    def set_com_output(
+        self,
+        device_type_id: int,
+        device_id: int,
+        *,
+        command_id: int,
+        relay_id: int,
+        output_id: int,
+        session_id: str,
+        rep: int = 0,
+    ) -> OperationResult:
+        """POST /api/AlarmSystem/ComOutputSet to control relays."""
+        payload = {
+            "DeviceTypeId": int(device_type_id),
+            "DeviceId": int(device_id),
+            "CommandId": int(command_id),
+            "RelayId": int(relay_id),
+            "OutputId": int(output_id),
+            "Rep": int(rep),
+            "SessionId": session_id,
+        }
+        data = self.post_json("/api/AlarmSystem/ComOutputSet", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected ComOutputSet payload: {data!r}")
+        return OperationResult.from_json(data)
+
+    def set_device_notification_subscriptions(
+        self,
+        device_id: int,
+        mobile_device_id: str,
+        *,
+        g1_emergency: bool,
+        g2_other: bool,
+        g3_power_monitoring: bool,
+        g4_device_state: bool,
+        g5_health_check: bool,
+        g6_zone_bypass: bool,
+        partition_filter: Iterable[int] | None = None,
+        source: str | None = None,
+    ) -> None:
+        """POST /api/Push/SetDeviceNotificationSubscriptions to update settings."""
+        payload: dict[str, object] = {
+            "MobileClientId": self.client_id,
+            "MobileDeviceId": mobile_device_id,
+            "DeviceId": int(device_id),
+            "Source": source or self.client_id,
+            "G1_Emergency": bool(g1_emergency),
+            "G2_Other": bool(g2_other),
+            "G3_PowerMonitoring": bool(g3_power_monitoring),
+            "G4_DeviceState": bool(g4_device_state),
+            "G5_HealthCheck": bool(g5_health_check),
+            "G6_ZoneBypass": bool(g6_zone_bypass),
+        }
+        if partition_filter is not None:
+            payload["PartitionFilter"] = [int(x) for x in partition_filter]
+        response = self.post(
+            "/api/Push/SetDeviceNotificationSubscriptions", json=payload
+        )
+        if response.status_code != 200:
+            raise ArmMERequestError(
+                "POST /api/Push/SetDeviceNotificationSubscriptions -> "
+                f"{response.status_code}: {self._format_error_detail(response)}"
+            )
+
+    def get_account_subscriptions(self) -> AccountSubscriptions:
+        """GET /api/Account/Subscriptions/list for the current user."""
+        data = self.get_json("/api/Account/Subscriptions/list")
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected account subscriptions payload: {data!r}")
+        return AccountSubscriptions.from_json(data)
+
+    def rename_zone(
+        self,
+        device_id: int,
+        zone_number: int,
+        name: str,
+    ) -> OperationResult:
+        """POST /api/mydevices/config/rename/zone to rename a zone."""
+        payload = {
+            "DeviceId": int(device_id),
+            "ZoneNumber": int(zone_number),
+            "Name": name,
+        }
+        data = self.post_json("/api/mydevices/config/rename/zone", payload=payload)
+        if not isinstance(data, dict):
+            raise ArmMERequestError(f"Unexpected rename zone payload: {data!r}")
+        return OperationResult.from_json(data)
 
     def unbypass_zone(
         self,
