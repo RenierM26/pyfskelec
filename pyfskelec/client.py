@@ -162,7 +162,9 @@ class ArmMEClient:
     ) -> requests.Response:
         """Perform an authenticated request with optional 401 retry."""
         self._ensure_token()
-        response = self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
+        response = self.s.request(
+            method, self._url(path), timeout=self.timeout, **kwargs
+        )
         if (
             response.status_code == 401
             and retry_on_401
@@ -223,7 +225,9 @@ class ArmMEClient:
                 f"{method.upper()} {path} -> 409 Conflict: {detail}"
             )
 
-        raise ArmMERequestError(f"{method.upper()} {path} -> {response.status_code}: {detail}")
+        raise ArmMERequestError(
+            f"{method.upper()} {path} -> {response.status_code}: {detail}"
+        )
 
     @staticmethod
     def _format_error_detail(response: requests.Response) -> str:
@@ -470,7 +474,6 @@ class ArmMEClient:
         )
         return sid, open_info
 
-
     @staticmethod
     def map_zone_status_to_names(
         zone_status: Iterable[ZoneStatus],
@@ -512,7 +515,9 @@ class ArmMEClient:
             session_id=session_id,
         )
         if isinstance(zones, list):
-            for name, active, bypassed in self.map_zone_status_to_names(zones, zone_names):
+            for name, active, bypassed in self.map_zone_status_to_names(
+                zones, zone_names
+            ):
                 logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
         else:
             logger.warning("Zone status failure detected, attempting reconnection")

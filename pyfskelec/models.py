@@ -65,7 +65,9 @@ class DeviceSummary:
             version_panel=data.get("VersionPanel"),
             version_config=data.get("VersionConfig"),
             panel_type_id=(
-                int(data["PanelTypeId"]) if data.get("PanelTypeId") is not None else None
+                int(data["PanelTypeId"])
+                if data.get("PanelTypeId") is not None
+                else None
             ),
             panel_type_name=data.get("PanelTypeName"),
         )
@@ -200,7 +202,9 @@ class DeviceCapability:
             wireless_enabled=bool(get_value("WirelessEnabled", False)),
             sigfox_enabled=bool(get_value("SigFoxEnabled", False)),
             serial_protocol=get_value("SerialProtocol"),
-            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
+            serial_state=int(serial_state_raw)
+            if serial_state_raw is not None
+            else None,
             serial_ready=get_value("SerialReady"),
             is_serial=get_value("IsSerial"),
             has_panel=get_value("HasPanel"),
@@ -491,7 +495,9 @@ class ApiFailure:
         return ApiFailure(
             succeeded=bool(data.get("Succeeded", False)),
             apn_error_code=(
-                int(data["ApnErrorCode"]) if data.get("ApnErrorCode") is not None else None
+                int(data["ApnErrorCode"])
+                if data.get("ApnErrorCode") is not None
+                else None
             ),
             custom_error_code=(
                 int(data["CustomErrorCode"])
@@ -544,7 +550,6 @@ class AccountProfile:
 
 
 @dataclass(frozen=True)
-@dataclass(frozen=True)
 class ComStatus:
     """Communication module status and metrics."""
 
@@ -584,7 +589,9 @@ class AppVersionInfo:
             beta_version=str(data.get("BetaVersion", "")),
             force_update_version=str(data.get("ForceUpdateVersion", "")),
             terms_version=(
-                str(data["TermsVersion"]) if data.get("TermsVersion") is not None else None
+                str(data["TermsVersion"])
+                if data.get("TermsVersion") is not None
+                else None
             ),
             privacy_version=(
                 str(data["PrivacyVersion"])
