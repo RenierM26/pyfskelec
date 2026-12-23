@@ -64,6 +64,12 @@ Omit the optional `--password` flag to use the password prompt instead of puttin
 
 For operations that send a panel code, the client reports HTTP errors by endpoint and status without dumping the full URL or response body. Avoid HTTP debug logging with real panel credentials: the underlying HTTP library can log the request URL separately.
 
+## Client error handling
+
+- An explicit OAuth `invalid_grant` response raises `ArmMEAuthError`, so a caller can ask for credentials again. Other token endpoint failures raise `ArmMERequestError`. A malformed replacement token does not overwrite the installed credentials.
+- Partition rows require `AwayArmed` and `Alarmed`; zone rows require `IsActive` and `Bypassed`. Status flags accept JSON booleans and integer `0` or `1`, not text or arbitrary truthy values. Omitted legacy `AcFail` and `StayArmed1` fields keep their existing defaults.
+- `start_session()` requires a confirmed open before returning a session ID. `poll_loop()` attempts cleanup even when a later request fails and preserves the original polling error if cleanup also fails.
+
 ## Development
 
 Run the checks from an activated virtual environment:

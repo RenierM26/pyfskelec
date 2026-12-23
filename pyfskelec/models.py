@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+import re
 from typing import Any
+
+
+def _panel_flag(data: dict[str, Any], name: str, *, default: bool | None = None) -> bool:
+    """Read a JSON boolean, retaining explicit legacy binary integers."""
+    value = data.get(name, default)
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"Missing or invalid panel flag: {name}")
 
 
 @dataclass(frozen=True)
@@ -74,24 +85,47 @@ class DeviceSummary:
 class TokenBundle:
     """OAuth token bundle returned from the /Token endpoint."""
 
-    access_token: str
+    access_token: str = field(repr=False)
     token_type: str
     expires_in: int
-    refresh_token: str | None = None
+    refresh_token: str | None = field(default=None, repr=False)
     client_id: str | None = None
     email: str | None = None
     first_name: str | None = None
     user_role: str | None = None
-    raw: dict[str, Any] | None = None
+    raw: dict[str, Any] | None = field(default=None, repr=False)
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> TokenBundle:
-        """Return a TokenBundle parsed from an API payload."""
+        """Validate the OAuth credentials before building a token bundle."""
+        access_token = data.get("access_token")
+        if not isinstance(access_token, str) or not re.fullmatch(
+            r"[A-Za-z0-9._~+/-]+=*", access_token
+        ):
+            raise ValueError("Invalid bearer access token")
+
+        token_type = data.get("token_type", "bearer")
+        if not isinstance(token_type, str) or token_type.casefold() != "bearer":
+            raise ValueError("Unsupported token type")
+
+        refresh_token = data.get("refresh_token")
+        if refresh_token is not None and (
+            not isinstance(refresh_token, str) or (refresh_token and not refresh_token.strip())
+        ):
+            raise ValueError("Invalid refresh token")
+
+        raw_expiry = data.get("expires_in", 3600)
+        if type(raw_expiry) not in (int, str):
+            raise ValueError("Invalid token lifetime")
+        expires_in = int(raw_expiry)
+        if expires_in <= 0:
+            raise ValueError("Invalid token lifetime")
+
         return TokenBundle(
-            access_token=data["access_token"],
-            token_type=data.get("token_type", "bearer"),
-            expires_in=int(data.get("expires_in", 3600)),
-            refresh_token=data.get("refresh_token"),
+            access_token=access_token,
+            token_type=token_type,
+            expires_in=expires_in,
+            refresh_token=refresh_token,
             client_id=data.get("as:client_id"),
             email=data.get("Email"),
             first_name=data.get("FirstName") or data.get("name"),
@@ -421,7 +455,7 @@ class DeviceOpenInfo:
             serial_ready=get_value("SerialReady"),
             version_number=get_value("VersionNumber"),
             has_panic=get_value("HasPanic"),
-            succeeded=bool(get_value("Succeeded", False)),
+            succeeded=_panel_flag(data, "Succeeded", default=False),
             message=str(get_value("Message", "")),
             custom_error_code=int(get_value("CustomErrorCode", -1)),
             model_errors=get_value("ModelErrors"),
@@ -461,10 +495,10 @@ class PartitionStatus:
     def from_json(data: dict[str, Any]) -> PartitionStatus:
         """Return a PartitionStatus parsed from an API payload."""
         return PartitionStatus(
-            ac_fail=bool(data.get("AcFail", False)),
-            away_armed=bool(data.get("AwayArmed", False)),
-            stay_armed1=bool(data.get("StayArmed1", False)),
-            alarmed=bool(data.get("Alarmed", False)),
+            ac_fail=_panel_flag(data, "AcFail", default=False),
+            away_armed=_panel_flag(data, "AwayArmed"),
+            stay_armed1=_panel_flag(data, "StayArmed1", default=False),
+            alarmed=_panel_flag(data, "Alarmed"),
         )
 
 
@@ -505,8 +539,8 @@ class ZoneStatus:
     def from_json(data: dict[str, Any]) -> ZoneStatus:
         """Return a ZoneStatus parsed from an API payload."""
         return ZoneStatus(
-            is_active=bool(data.get("IsActive", False)),
-            bypassed=bool(data.get("Bypassed", False)),
+            is_active=_panel_flag(data, "IsActive"),
+            bypassed=_panel_flag(data, "Bypassed"),
         )
 
 

@@ -11,7 +11,8 @@ Features:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 import json
 import logging
 import re
@@ -189,7 +190,6 @@ class ArmMEClient:
         scope: str | None = None,
     ) -> TokenBundle:
         """POST /Token with grant_type=password (+ client_id/client_secret)."""
-        url = f"{self.base}/Token"
         form = {
             "grant_type": "password",
             "username": username,
@@ -200,10 +200,7 @@ class ArmMEClient:
         if scope:
             form["scope"] = scope
 
-        response = self.s.post(url, data=form, timeout=self.timeout)
-        self._ensure_status(response, "POST", url)
-
-        token_bundle = TokenBundle.from_json(response.json())
+        token_bundle = self._request_token(form)
         self._install_token(token_bundle)
         return token_bundle
 
@@ -212,26 +209,60 @@ class ArmMEClient:
         if not self._token or not self._token.refresh_token:
             raise ArmMEAuthError("No refresh_token available")
 
-        url = f"{self.base}/Token"
+        refresh_token = self._token.refresh_token
         form = {
             "grant_type": "refresh_token",
-            "refresh_token": self._token.refresh_token,
+            "refresh_token": refresh_token,
             "client_id": self.client_id,
             "client_secret": self.client_secret,
         }
-        response = self.s.post(url, data=form, timeout=self.timeout)
-        self._ensure_status(response, "POST", url)
-
-        token_bundle = TokenBundle.from_json(response.json())
-        if not token_bundle.refresh_token and self._token.refresh_token:
-            token_bundle.refresh_token = self._token.refresh_token
+        token_bundle = self._request_token(form)
+        if not token_bundle.refresh_token:
+            token_bundle.refresh_token = refresh_token
         self._install_token(token_bundle)
         return token_bundle
 
+    def _request_token(self, form: dict[str, str]) -> TokenBundle:
+        try:
+            response = self.s.post(f"{self.base}/Token", data=form, timeout=self.timeout)
+        except requests.RequestException:
+            pass
+        else:
+            return self._parse_token_response(response)
+        raise ArmMERequestError("POST /Token -> transport error")
+
+    @staticmethod
+    def _parse_token_response(response: requests.Response) -> TokenBundle:
+        status = response.status_code
+        if status not in (200, 400, 401):
+            raise ArmMERequestError(f"POST /Token -> {status}")
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+
+        if status != 200:
+            if isinstance(data, dict) and data.get("error") == "invalid_grant":
+                raise ArmMEAuthError(f"POST /Token -> {status} (invalid_grant)")
+            # Do not include OAuth response bodies or untrusted error descriptions.
+            raise ArmMERequestError(f"POST /Token -> {status}")
+
+        if isinstance(data, dict):
+            try:
+                return TokenBundle.from_json(data)
+            except ValueError:
+                pass
+        raise ArmMERequestError("POST /Token returned an invalid token response")
+
     def _install_token(self, bundle: TokenBundle) -> None:
-        self._token = bundle
+        try:
+            expiry = time.time() + bundle.expires_in - 30
+        except OverflowError:
+            raise ArmMERequestError("POST /Token returned an invalid token lifetime") from None
         self.s.headers["Authorization"] = f"Bearer {bundle.access_token}"
-        self._exp_ts = time.time() + int(bundle.expires_in) - 30
+        self._token = bundle
+        self._exp_ts = expiry
 
     def _ensure_token(self) -> None:
         if not self._token:
@@ -834,7 +865,7 @@ class ArmMEClient:
         accuracy: float | None = None,
         session_id: str | None = None,
     ) -> tuple[str, DeviceOpenInfo]:
-        """Open a connection and return a fresh session id with open info."""
+        """Return a session id and open info only after the panel confirms success."""
         sid = session_id or new_session_id()
         open_info = self.open_connection(
             device_id=device.device_id,
@@ -845,6 +876,8 @@ class ArmMEClient:
             latitude=latitude,
             accuracy=accuracy,
         )
+        if not open_info.succeeded:
+            raise ArmMERequestError(f"POST {_OPEN_CONNECTION}: session not confirmed")
         return sid, open_info
 
     @staticmethod
@@ -868,37 +901,52 @@ class ArmMEClient:
         app_version: str = DEFAULT_APP_VERSION,
         session_id: str | None = None,
     ) -> None:
-        """Minimal polling example: open → fetch → print → close."""
-        logger.info("Opening connection for device %s", device.device_id)
-        session_id, _ = self.start_session(
-            device,
-            panel_code,
-            app_version=app_version,
-            session_id=session_id,
-        )
-
-        props = self.get_device_properties(device.device_id)
-        zone_names = props.names.zone_names
-
-        zones = self.zone_status(
-            device.device_type_id,
-            device.device_id,
-            panel_code,
-            partition,
-            session_id=session_id,
-        )
-        if isinstance(zones, list):
-            for name, active, bypassed in self.map_zone_status_to_names(zones, zone_names):
-                logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
-        else:
-            logger.warning("Zone status failure detected, attempting reconnection")
-            self.close_connection(device.device_id)
-            session_id, _ = self.start_session(
-                device,
+        """Poll the panel and attempt to close each confirmed session."""
+        with self._polling_session(device, panel_code, app_version, session_id) as sid:
+            props = self.get_device_properties(device.device_id)
+            zones = self.zone_status(
+                device.device_type_id,
+                device.device_id,
                 panel_code,
-                app_version=app_version,
+                partition,
+                session_id=sid,
             )
+            if isinstance(zones, list):
+                for name, active, bypassed in self.map_zone_status_to_names(
+                    zones, props.names.zone_names
+                ):
+                    logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
+                self._log_panel_status(device, panel_code, sid)
+                return
+            logger.warning("Zone status failure detected, attempting reconnection")
 
+        with self._polling_session(device, panel_code, app_version, None) as sid:
+            self._log_panel_status(device, panel_code, sid)
+
+    @contextmanager
+    def _polling_session(
+        self, device: DeviceSummary, panel_code: str, app_version: str, session_id: str | None
+    ) -> Iterator[str]:
+        logger.info("Opening connection for device %s", device.device_id)
+        sid, _ = self.start_session(
+            device, panel_code, app_version=app_version, session_id=session_id
+        )
+
+        poll_failed = True
+        try:
+            yield sid
+            poll_failed = False
+        finally:
+            logger.info("Closing connection for device %s", device.device_id)
+            try:
+                self.close_connection(device.device_id)
+            except Exception:
+                # A secondary cleanup failure must not hide the original poll failure.
+                if not poll_failed:
+                    raise
+                logger.warning("Could not close connection for device %s", device.device_id)
+
+    def _log_panel_status(self, device: DeviceSummary, panel_code: str, session_id: str) -> None:
         com_status = self.get_com_status(
             device.device_type_id,
             device.device_id,
@@ -929,6 +977,3 @@ class ArmMEClient:
                     partition_status.stay_armed1,
                     partition_status.alarmed,
                 )
-
-        logger.info("Closing connection for device %s", device.device_id)
-        self.close_connection(device.device_id)
