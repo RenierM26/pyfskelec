@@ -13,4 +13,3 @@ class ArmMEAuthError(ArmMEError):
 
 class ArmMERequestError(ArmMEError):
     """Raised for non-auth related HTTP errors reported by the API."""
-

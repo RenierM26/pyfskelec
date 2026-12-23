@@ -1,8 +1,8 @@
 # pyfskelec
 
-![Upload Python Package](https://github.com/RenierM26/pyfskelec/workflows/Upload%20Python%20Package/badge.svg)
+[![CI](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml/badge.svg)](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml)
 
-Minimal Python client for ArmME / MiFalcon alarm systems, reverse-engineered from the official mobile application. It is designed for experimentation, diagnostics, and integrations such as Home Assistant custom components.
+Unofficial Python client for ArmME / MiFalcon alarm systems. It is used by the [fsk_armme Home Assistant integration](https://github.com/RenierM26/fsk_armme), which installs the version pinned in its integration manifest.
 
 > ⚠️ This project is not affiliated with or endorsed by the ArmME / MiFalcon vendor. Use at your own risk and abide by the terms of service of the cloud API.
 
@@ -20,16 +20,18 @@ Minimal Python client for ArmME / MiFalcon alarm systems, reverse-engineered fro
 
 ## Installation
 
+Requires Python 3.10 or newer.
+
 ```bash
-pip install pyfskelec
+python -m pip install pyfskelec
 ```
 
 Or install from source:
 
 ```bash
-git clone https://github.com/your-user/pyfskelec.git
+git clone https://github.com/RenierM26/pyfskelec.git
 cd pyfskelec
-pip install -e .
+python -m pip install -e .
 ```
 
 ## Quick Start
@@ -37,56 +39,39 @@ pip install -e .
 ### Library usage
 
 ```python
-from pyfskelec import ArmMEClient, new_session_id
+from getpass import getpass
 
-client = ArmMEClient(client_secret="your_secret")
-client.login_password("email@example.com", "password")
+import requests
 
-profile = client.get_account_profile()
-print(profile.email)
+from pyfskelec import ArmMEClient
 
-for device in client.list_devices():
-    print(device.name, device.serial_no)
-
-# Poll a panel
-device = client.list_devices()[0]
-session_id = new_session_id()
-open_info = client.open_connection(device.device_id, device.device_type_id, "1234")
-print(open_info.version_number)
-
-zones = client.zone_status(device.device_type_id, device.device_id, "1234", 1, session_id=session_id)
-print(zones)
-
-client.close_connection(device.device_id)
+with requests.Session() as session:
+    client = ArmMEClient(session=session)
+    client.login_password("email@example.com", getpass())
+    for device in client.list_devices():
+        print(device.name, device.serial_no)
 ```
 
 ### Command-line helper
 
 ```bash
-python -m pyfskelec email@example.com password [serial] [panel_code]
+python -m pyfskelec --help
+# Or use the installed command:
+pyfskelec --help
 ```
 
-- Prints account profile and devices
-- If `panel_code` is provided, opens the connection briefly and logs status
-- Use `--verbose` for debug logging
-
-Run `python -m pyfskelec --help` for more options.
+Omit the optional `--password` flag to use the password prompt instead of putting your account password on the command line.
 
 ## Development
 
 ```bash
-pip install -r requirements_test.txt
-python -m ruff check pyfskelec
-python -m mypy pyfskelec
-pytest
+python -m pip install -e '.[test]'
+python -m ruff check .
+python -m ruff format --check .
+python -m pytest
 ```
 
-## Roadmap
-
-- Wiring for arming/disarming actions
-- Historical event retrieval
-- Push notification polling
-- Automated test coverage for the CLI
+CI tests Python 3.13, 3.14, and 3.15. The tests use synthetic API responses and do not need a cloud account, Home Assistant installation, or alarm panel.
 
 ## Contributing
 
@@ -94,11 +79,9 @@ Pull requests are welcome! Please:
 
 1. Fork the repository and create a feature branch
 2. Add tests or fixtures when possible
-3. Run linting and typing checks
+3. Run the development checks above
 4. Submit a PR with a clear description
-
-By contributing you agree to license your work under the project’s Apache 2.0 license.
 
 ## License
 
-GPL-3.0 license – see [LICENSE.md](LICENSE.md).
+GPL-3.0 — see [LICENSE](LICENSE).

@@ -11,12 +11,12 @@ Features:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 import json
 import logging
 import time
-from typing import Any
 import uuid
+from collections.abc import Iterable
+from typing import Any
 
 import requests
 
@@ -608,7 +608,9 @@ class ArmMEClient:
         """GET /api/Account/Subscriptions/list for the current user."""
         data = self.get_json("/api/Account/Subscriptions/list")
         if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected account subscriptions payload: {data!r}")
+            raise ArmMERequestError(
+                f"Unexpected account subscriptions payload: {data!r}"
+            )
         return AccountSubscriptions.from_json(data)
 
     def rename_zone(

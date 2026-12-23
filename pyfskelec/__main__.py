@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, is_dataclass
-from getpass import getpass
 import json
 import logging
 import sys
+from dataclasses import asdict, is_dataclass
+from getpass import getpass
 from typing import Any
 
 from .client import ArmMEClient
@@ -35,7 +35,6 @@ def _normalise(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [_normalise(v) for v in value]
     return value
-
 
 
 def _print_json(payload: Any) -> None:

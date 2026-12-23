@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -244,13 +244,13 @@ class DeviceConfigNames:
 
     @staticmethod
     def from_json_string(raw: str | None) -> DeviceConfigNames:
-        """Return DeviceConfigNames parsed from an embedded JSON string."""
-        if not raw:
-            return DeviceConfigNames(None, {}, {}, None, None, None, None, None)
+        """Parse an embedded config object, or return empty names."""
         try:
-            payload = json.loads(raw)
+            payload = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            return DeviceConfigNames(None, {}, {}, None, None, None, None, None)
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         return DeviceConfigNames(
             device_name=payload.get("DeviceName"),
             zone_names=payload.get("ZoneNames", {}) or {},
@@ -600,6 +600,7 @@ class AppVersionInfo:
             ),
         )
 
+
 @dataclass(frozen=True)
 class DeviceNotificationSubscriptions:
     """Push notification subscription settings for a device."""
@@ -656,5 +657,3 @@ class AccountSubscriptions:
             has_cancel_code=bool(data.get("HasCancelCode", False)),
             has_duress_code=bool(data.get("HasDuressCode", False)),
         )
-
-
