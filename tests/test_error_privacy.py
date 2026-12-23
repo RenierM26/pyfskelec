@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
-import traceback
 from collections.abc import Iterator
 from io import BytesIO
+import json
+import traceback
 from unittest.mock import Mock
 from urllib.parse import quote
 
@@ -134,7 +134,7 @@ def test_panel_transport_error_does_not_log_the_original_exception(
     assert PANEL_CODE not in trace
 
 
-@pytest.mark.parametrize("body", ["not JSON", '["%s"]' % PANEL_CODE])
+@pytest.mark.parametrize("body", ["not JSON", f'["{PANEL_CODE}"]'])
 def test_invalid_status_payload_raises_a_safe_error(
     authenticated_client: tuple[ArmMEClient, Mock],
     body: str,
@@ -172,7 +172,9 @@ def test_panel_status_failure_redacts_the_message_and_keeps_the_error_code(
     )
 
 
-@pytest.mark.parametrize("operation", ["open_connection", "set_zone_bypass", "away_arm", "disarm", "stay_arm"])
+@pytest.mark.parametrize(
+    "operation", ["open_connection", "set_zone_bypass", "away_arm", "disarm", "stay_arm"]
+)
 def test_panel_operation_failure_redacts_nested_diagnostics(
     authenticated_client: tuple[ArmMEClient, Mock], operation: str
 ) -> None:
@@ -190,7 +192,9 @@ def test_panel_operation_failure_redacts_nested_diagnostics(
     if operation == "set_zone_bypass":
         kwargs.update(zone=1, bypass=True)
 
-    result = getattr(client, operation)(device_type_id=1, device_id=2, panel_code=PANEL_CODE, **kwargs)
+    result = getattr(client, operation)(
+        device_type_id=1, device_id=2, panel_code=PANEL_CODE, **kwargs
+    )
 
     assert result.succeeded is False
     assert result.custom_error_code == 42

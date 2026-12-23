@@ -105,33 +105,23 @@ def test_device_properties_preserve_config_names(
 def test_device_properties_default_when_config_names_unavailable(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, raw: str | None
 ) -> None:
-    monkeypatch.setattr(
-        client, "get_json", lambda _: {"DeviceId": 2, "DeviceConfig": raw}
-    )
+    monkeypatch.setattr(client, "get_json", lambda _: {"DeviceId": 2, "DeviceConfig": raw})
 
     properties = client.get_device_properties(2)
 
     assert properties.device_id == 2
-    assert properties.names == DeviceConfigNames(
-        None, {}, {}, None, None, None, None, None
-    )
+    assert properties.names == DeviceConfigNames(None, {}, {}, None, None, None, None, None)
 
 
 def test_partition_and_zone_payloads_keep_reported_state(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        client, "get_json", lambda _: [{"AwayArmed": True, "Alarmed": False}]
-    )
+    monkeypatch.setattr(client, "get_json", lambda _: [{"AwayArmed": True, "Alarmed": False}])
     assert client.partition_status_all(1, 2, "fixture", session_id="fixture") == [
-        PartitionStatus(
-            ac_fail=False, away_armed=True, stay_armed1=False, alarmed=False
-        )
+        PartitionStatus(ac_fail=False, away_armed=True, stay_armed1=False, alarmed=False)
     ]
 
-    monkeypatch.setattr(
-        client, "get_json", lambda _: [{"IsActive": False, "Bypassed": True}]
-    )
+    monkeypatch.setattr(client, "get_json", lambda _: [{"IsActive": False, "Bypassed": True}])
     assert client.zone_status(1, 2, "fixture", 1, session_id="fixture") == [
         ZoneStatus(is_active=False, bypassed=True)
     ]
@@ -148,9 +138,7 @@ def test_status_failure_stays_distinct_from_an_empty_status_list(
         "get_json",
         lambda _: {"Succeeded": False, "CustomErrorCode": 0, "Message": "Unavailable"},
     )
-    assert client.partition_status_all(
-        1, 2, "fixture", session_id="fixture"
-    ) == ApiFailure(
+    assert client.partition_status_all(1, 2, "fixture", session_id="fixture") == ApiFailure(
         succeeded=False,
         apn_error_code=None,
         custom_error_code=0,

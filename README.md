@@ -62,16 +62,25 @@ pyfskelec --help
 
 Omit the optional `--password` flag to use the password prompt instead of putting your account password on the command line.
 
+For operations that send a panel code, the client reports HTTP errors by endpoint and status without dumping the full URL or response body. Avoid HTTP debug logging with real panel credentials: the underlying HTTP library can log the request URL separately.
+
 ## Development
 
+Run the checks from an activated virtual environment:
+
 ```bash
-python -m pip install -e '.[test]'
+python -m pip install -e '.[test,lint]'
+python -m pip check
 python -m ruff check .
 python -m ruff format --check .
+codespell pyfskelec tests setup.py README.md pyproject.toml .github
+python -m mypy .
+python -m pyright pyfskelec
+python -m pip_audit --progress-spinner off --skip-editable
 python -m pytest
 ```
 
-CI tests Python 3.13, 3.14, and 3.15. The tests use synthetic API responses and do not need a cloud account, Home Assistant installation, or alarm panel.
+CI tests Python 3.13, 3.14, and 3.15. The lint job runs on Python 3.14 and keeps Python 3.10 as the compatibility target. The tests use synthetic API responses and do not need a cloud account, Home Assistant installation, or alarm panel.
 
 ## Contributing
 

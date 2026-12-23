@@ -11,14 +11,14 @@ Features:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import json
 import logging
 import re
 import time
-import uuid
-from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
 from urllib.parse import quote, quote_plus, urlsplit
+import uuid
 
 import requests
 
@@ -100,7 +100,9 @@ def _redact_panel_diagnostics(data: dict[str, Any], panel_code: str) -> dict[str
         json.dumps(panel_code)[1:-1],
         json.dumps(panel_code, ensure_ascii=False)[1:-1],
     }
-    pattern = re.compile("|".join(re.escape(code) for code in sorted(variants, key=len, reverse=True)))
+    pattern = re.compile(
+        "|".join(re.escape(code) for code in sorted(variants, key=len, reverse=True))
+    )
 
     def redact(value: Any) -> Any:
         if isinstance(value, str):
@@ -506,9 +508,7 @@ class ArmMEClient:
         }
         data = self.post_json("/api/AlarmSystem/ComSettingsStatus", payload=payload)
         if not isinstance(data, list):
-            raise ArmMERequestError(
-                f"Unexpected payload for ComSettingsStatus: {data!r}"
-            )
+            raise ArmMERequestError(f"Unexpected payload for ComSettingsStatus: {data!r}")
         return [ComSettingStatus.from_json(item) for item in data]
 
     def partition_status_all(
@@ -544,9 +544,12 @@ class ArmMEClient:
             f"{_ZONE_STATUS}/{int(device_type_id)}/{int(device_id)}/"
             f"{panel_code}/{int(partition)}/{self.client_id}/{int(rep)}/{session_id}"
         )
-        return _parse_panel_status(self.get_json(path), ZoneStatus.from_json, _ZONE_STATUS, panel_code)
+        return _parse_panel_status(
+            self.get_json(path), ZoneStatus.from_json, _ZONE_STATUS, panel_code
+        )
 
-    def set_zone_bypass(
+    # Keep the existing keyword arguments for callers of this public API.
+    def set_zone_bypass(  # noqa: PLR0913
         self,
         device_type_id: int,
         device_id: int,
@@ -625,9 +628,7 @@ class ArmMEClient:
             "MobileDeviceId": mobile_device_id,
             "MobileClientId": self.client_id,
         }
-        data = self.post_json(
-            "/api/Push/GetDeviceNotificationSubscriptions", payload=payload
-        )
+        data = self.post_json("/api/Push/GetDeviceNotificationSubscriptions", payload=payload)
         if not isinstance(data, dict):
             raise ArmMERequestError(
                 f"Unexpected device notification subscriptions payload: {data!r}"
@@ -689,9 +690,7 @@ class ArmMEClient:
         }
         if partition_filter is not None:
             payload["PartitionFilter"] = [int(x) for x in partition_filter]
-        response = self.post(
-            "/api/Push/SetDeviceNotificationSubscriptions", json=payload
-        )
+        response = self.post("/api/Push/SetDeviceNotificationSubscriptions", json=payload)
         if response.status_code != 200:
             raise ArmMERequestError(
                 "POST /api/Push/SetDeviceNotificationSubscriptions -> "
@@ -702,9 +701,7 @@ class ArmMEClient:
         """GET /api/Account/Subscriptions/list for the current user."""
         data = self.get_json("/api/Account/Subscriptions/list")
         if not isinstance(data, dict):
-            raise ArmMERequestError(
-                f"Unexpected account subscriptions payload: {data!r}"
-            )
+            raise ArmMERequestError(f"Unexpected account subscriptions payload: {data!r}")
         return AccountSubscriptions.from_json(data)
 
     def rename_zone(
@@ -891,9 +888,7 @@ class ArmMEClient:
             session_id=session_id,
         )
         if isinstance(zones, list):
-            for name, active, bypassed in self.map_zone_status_to_names(
-                zones, zone_names
-            ):
+            for name, active, bypassed in self.map_zone_status_to_names(zones, zone_names):
                 logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
         else:
             logger.warning("Zone status failure detected, attempting reconnection")

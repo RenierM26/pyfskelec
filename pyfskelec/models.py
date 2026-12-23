@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
+import json
 from typing import Any
 
 
@@ -47,8 +47,7 @@ class DeviceSummary:
     def from_json(data: dict[str, Any]) -> DeviceSummary:
         """Return a DeviceSummary parsed from an API payload."""
         partition_access = [
-            PartitionAccess.from_json(item)
-            for item in (data.get("PartitionAccess") or [])
+            PartitionAccess.from_json(item) for item in (data.get("PartitionAccess") or [])
         ]
         return DeviceSummary(
             name=str(data.get("Name", "")),
@@ -65,9 +64,7 @@ class DeviceSummary:
             version_panel=data.get("VersionPanel"),
             version_config=data.get("VersionConfig"),
             panel_type_id=(
-                int(data["PanelTypeId"])
-                if data.get("PanelTypeId") is not None
-                else None
+                int(data["PanelTypeId"]) if data.get("PanelTypeId") is not None else None
             ),
             panel_type_name=data.get("PanelTypeName"),
         )
@@ -202,9 +199,7 @@ class DeviceCapability:
             wireless_enabled=bool(get_value("WirelessEnabled", False)),
             sigfox_enabled=bool(get_value("SigFoxEnabled", False)),
             serial_protocol=get_value("SerialProtocol"),
-            serial_state=int(serial_state_raw)
-            if serial_state_raw is not None
-            else None,
+            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
             serial_ready=get_value("SerialReady"),
             is_serial=get_value("IsSerial"),
             has_panel=get_value("HasPanel"),
@@ -316,9 +311,7 @@ class DeviceProperties:
             ss1=float(ss1_raw) if ss1_raw is not None else None,
             ss2=float(ss2_raw) if ss2_raw is not None else None,
             serial_protocol=data.get("SerialProtocol"),
-            serial_state=int(serial_state_raw)
-            if serial_state_raw is not None
-            else None,
+            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
             serial_ready=data.get("SerialReady"),
             rest_api=data.get("RestApi"),
             always_available_enabled=data.get("AlwaysAvailableEnabled"),
@@ -364,9 +357,7 @@ class CompanyInfo:
             emergency_number=get_value("EmergencyNumber"),
             support_email=get_value("SupportEmail"),
             has_created_theme=bool(get_value("HasCreatedTheme", False)),
-            company_theme_id=int(company_theme_raw)
-            if company_theme_raw is not None
-            else None,
+            company_theme_id=int(company_theme_raw) if company_theme_raw is not None else None,
             date_last_updated_utc=get_value("DateLastUpdatedUtc"),
         )
 
@@ -426,9 +417,7 @@ class DeviceOpenInfo:
             always_available_enabled=get_value("AlwaysAvailableEnabled"),
             wireless_enabled=get_value("WirelessEnabled"),
             sigfox_enabled=get_value("SigFoxEnabled"),
-            serial_state=int(serial_state_raw)
-            if serial_state_raw is not None
-            else None,
+            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
             serial_ready=get_value("SerialReady"),
             version_number=get_value("VersionNumber"),
             has_panic=get_value("HasPanic"),
@@ -495,14 +484,10 @@ class ApiFailure:
         return ApiFailure(
             succeeded=bool(data.get("Succeeded", False)),
             apn_error_code=(
-                int(data["ApnErrorCode"])
-                if data.get("ApnErrorCode") is not None
-                else None
+                int(data["ApnErrorCode"]) if data.get("ApnErrorCode") is not None else None
             ),
             custom_error_code=(
-                int(data["CustomErrorCode"])
-                if data.get("CustomErrorCode") is not None
-                else None
+                int(data["CustomErrorCode"]) if data.get("CustomErrorCode") is not None else None
             ),
             message=data.get("Message"),
             level=(int(data["Level"]) if data.get("Level") is not None else None),
@@ -589,14 +574,10 @@ class AppVersionInfo:
             beta_version=str(data.get("BetaVersion", "")),
             force_update_version=str(data.get("ForceUpdateVersion", "")),
             terms_version=(
-                str(data["TermsVersion"])
-                if data.get("TermsVersion") is not None
-                else None
+                str(data["TermsVersion"]) if data.get("TermsVersion") is not None else None
             ),
             privacy_version=(
-                str(data["PrivacyVersion"])
-                if data.get("PrivacyVersion") is not None
-                else None
+                str(data["PrivacyVersion"]) if data.get("PrivacyVersion") is not None else None
             ),
         )
 

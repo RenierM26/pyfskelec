@@ -15,6 +15,17 @@ setuptools.setup(
     python_requires=">=3.10",
     packages=setuptools.find_packages(include=["pyfskelec", "pyfskelec.*"]),
     install_requires=["requests"],
-    extras_require={"test": ["pytest>=8", "ruff"]},
+    extras_require={
+        "test": ["pytest>=8"],
+        "lint": [
+            "codespell",
+            "mypy",
+            "pip-audit",
+            "pyright",
+            "ruff",
+            "types-requests",
+            "types-setuptools",
+        ],
+    },
     entry_points={"console_scripts": ["pyfskelec = pyfskelec.__main__:main"]},
 )
