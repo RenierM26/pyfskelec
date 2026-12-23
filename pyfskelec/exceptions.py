@@ -8,7 +8,7 @@ class ArmMEError(Exception):
 
 
 class ArmMEAuthError(ArmMEError):
-    """Raised when authentication, login, or token refresh fails."""
+    """Raised when credentials are rejected or authentication is required."""
 
 
 class ArmMERequestError(ArmMEError):
