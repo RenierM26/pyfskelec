@@ -37,7 +37,6 @@ def _normalise(value: Any) -> Any:
     return value
 
 
-
 def _print_json(payload: Any) -> None:
     normalised = _normalise(payload)
     if isinstance(normalised, (dict, list, tuple)):
