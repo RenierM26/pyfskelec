@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, TypeVar
+from urllib.parse import quote, quote_plus, urlsplit
 
 import requests
 
@@ -50,6 +52,92 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OPEN_CONNECTION = "/api/DeviceConnection/Open"
+_PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
+_ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
+_ZONE_BYPASS = "/api/AlarmSystem/ZoneBypass"
+_AWAY_ARM = "/api/AlarmSystem/AwayArm"
+_DISARM = "/api/AlarmSystem/Disarm"
+_STAY_ARM = "/api/AlarmSystem/StayArm"
+_PANEL_CODE_ENDPOINTS = (
+    _OPEN_CONNECTION,
+    _PARTITION_STATUS,
+    _ZONE_STATUS,
+    _ZONE_BYPASS,
+    _AWAY_ARM,
+    _DISARM,
+    _STAY_ARM,
+)
+_PanelResult = TypeVar("_PanelResult")
+
+
+def _panel_endpoint(path: str) -> str | None:
+    """Return the static endpoint label for requests carrying a panel code."""
+    try:
+        route = "/" + urlsplit(path).path.lstrip("/")
+    except ValueError:
+        return None
+    return next(
+        (
+            endpoint
+            for endpoint in _PANEL_CODE_ENDPOINTS
+            if route == endpoint or route.startswith(f"{endpoint}/")
+        ),
+        None,
+    )
+
+
+def _redact_panel_diagnostics(data: dict[str, Any], panel_code: str) -> dict[str, Any]:
+    """Redact a submitted code in structured API messages and validation errors."""
+    if not panel_code or ("Message" not in data and "ModelErrors" not in data):
+        return data
+
+    variants = {
+        panel_code,
+        quote(panel_code, safe=""),
+        quote_plus(panel_code),
+        json.dumps(panel_code)[1:-1],
+        json.dumps(panel_code, ensure_ascii=False)[1:-1],
+    }
+    pattern = re.compile("|".join(re.escape(code) for code in sorted(variants, key=len, reverse=True)))
+
+    def redact(value: Any) -> Any:
+        if isinstance(value, str):
+            return pattern.sub("[redacted]", value)
+        if isinstance(value, dict):
+            return {redact(key): redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, (int, float)) and str(value) in variants:
+            return "[redacted]"
+        return value
+
+    return {
+        key: redact(value) if key in {"Message", "ModelErrors"} else value
+        for key, value in data.items()
+    }
+
+
+def _parse_panel_object(
+    data: object, parser: Callable[[dict[str, Any]], _PanelResult], endpoint: str, panel_code: str
+) -> _PanelResult:
+    """Parse a panel response without echoing malformed values in exceptions."""
+    if isinstance(data, dict):
+        try:
+            return parser(_redact_panel_diagnostics(data, panel_code))
+        except (TypeError, ValueError):
+            pass
+    raise ArmMERequestError(f"Unexpected {endpoint} payload")
+
+
+def _parse_panel_status(
+    data: object, parser: Callable[[dict[str, Any]], _PanelResult], endpoint: str, panel_code: str
+) -> list[_PanelResult] | ApiFailure:
+    """Keep reported states distinct from a structured API failure."""
+    if isinstance(data, list):
+        return [_parse_panel_object(item, parser, endpoint, panel_code) for item in data]
+    return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
 
 
 def new_session_id() -> str:
@@ -164,9 +252,7 @@ class ArmMEClient:
     ) -> requests.Response:
         """Perform an authenticated request with optional 401 retry."""
         self._ensure_token()
-        response = self.s.request(
-            method, self._url(path), timeout=self.timeout, **kwargs
-        )
+        response = self._send(method, path, **kwargs)
         if (
             response.status_code == 401
             and retry_on_401
@@ -175,15 +261,30 @@ class ArmMEClient:
         ):
             logger.debug("401 encountered, attempting token refresh")
             self.refresh()
-            response = self.s.request(
-                method,
-                self._url(path),
-                timeout=self.timeout,
-                **kwargs,
-            )
+            response = self._send(method, path, **kwargs)
 
         self._ensure_status(response, method, path)
         return response
+
+    def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        try:
+            return self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
+        except requests.RequestException:
+            endpoint = _panel_endpoint(path)
+            if endpoint is None:
+                raise
+        # Requests exceptions can contain the original URL. Do not chain them.
+        raise ArmMERequestError(f"{method.upper()} {endpoint} -> transport error")
+
+    @staticmethod
+    def _decode_json(response: requests.Response, path: str) -> Any:
+        try:
+            return response.json()
+        except requests.exceptions.JSONDecodeError:
+            endpoint = _panel_endpoint(path)
+            if endpoint is None:
+                raise
+        raise ArmMERequestError(f"{endpoint} returned invalid JSON")
 
     def get(self, path: str, **kwargs: Any) -> requests.Response:
         """Issue a GET request using the authenticated session."""
@@ -203,13 +304,14 @@ class ArmMEClient:
 
     def get_json(self, path: str, **kwargs: Any) -> Any:
         """Return JSON decoded response for a GET request."""
-        return self.get(path, **kwargs).json()
+        return self._decode_json(self.get(path, **kwargs), path)
 
     def post_json(self, path: str, payload: Any, **kwargs: Any) -> Any:
         """POST JSON payload and return decoded response."""
         headers = kwargs.pop("headers", {})
         headers = {"Content-Type": "application/json", **headers}
-        return self.post(path, json=payload, headers=headers, **kwargs).json()
+        response = self.post(path, json=payload, headers=headers, **kwargs)
+        return self._decode_json(response, path)
 
     def _ensure_status(
         self,
@@ -221,15 +323,14 @@ class ArmMEClient:
         if response.status_code == 200:
             return
 
-        detail = self._format_error_detail(response)
-        if response.status_code == 409:
-            raise ArmMERequestError(
-                f"{method.upper()} {path} -> 409 Conflict: {detail}"
-            )
+        status = "409 Conflict" if response.status_code == 409 else str(response.status_code)
+        endpoint = _panel_endpoint(path)
+        if endpoint is not None:
+            # The full path and the server's error body may both contain the code.
+            raise ArmMERequestError(f"{method.upper()} {endpoint} -> {status}")
 
-        raise ArmMERequestError(
-            f"{method.upper()} {path} -> {response.status_code}: {detail}"
-        )
+        detail = self._format_error_detail(response)
+        raise ArmMERequestError(f"{method.upper()} {path} -> {status}: {detail}")
 
     @staticmethod
     def _format_error_detail(response: requests.Response) -> str:
@@ -373,8 +474,8 @@ class ArmMEClient:
         if accuracy is not None:
             payload["Accuracy"] = float(accuracy)
 
-        data = self.post_json("/api/DeviceConnection/Open", payload=payload)
-        return DeviceOpenInfo.from_json(data)
+        data = self.post_json(_OPEN_CONNECTION, payload=payload)
+        return _parse_panel_object(data, DeviceOpenInfo.from_json, _OPEN_CONNECTION, panel_code)
 
     def close_connection(self, device_id: int) -> OperationResult:
         """POST /api/DeviceConnection/Close."""
@@ -421,14 +522,12 @@ class ArmMEClient:
     ) -> list[PartitionStatus] | ApiFailure:
         """GET partition status for all partitions or return the failure payload."""
         path = (
-            f"/api/AlarmSystem/PartitionStatusAll/"
-            f"{int(device_type_id)}/{int(device_id)}/{panel_code}/"
+            f"{_PARTITION_STATUS}/{int(device_type_id)}/{int(device_id)}/{panel_code}/"
             f"{self.client_id}/{int(rep)}/{session_id}"
         )
-        data = self.get_json(path)
-        if isinstance(data, list):
-            return [PartitionStatus.from_json(item) for item in data]
-        return ApiFailure.from_json(data)
+        return _parse_panel_status(
+            self.get_json(path), PartitionStatus.from_json, _PARTITION_STATUS, panel_code
+        )
 
     def zone_status(
         self,
@@ -442,13 +541,10 @@ class ArmMEClient:
     ) -> list[ZoneStatus] | ApiFailure:
         """GET zone status or return the failure payload when the API reports error."""
         path = (
-            f"/api/AlarmSystem/ZoneStatus/{int(device_type_id)}/{int(device_id)}/"
+            f"{_ZONE_STATUS}/{int(device_type_id)}/{int(device_id)}/"
             f"{panel_code}/{int(partition)}/{self.client_id}/{int(rep)}/{session_id}"
         )
-        data = self.get_json(path)
-        if isinstance(data, list):
-            return [ZoneStatus.from_json(item) for item in data]
-        return ApiFailure.from_json(data)
+        return _parse_panel_status(self.get_json(path), ZoneStatus.from_json, _ZONE_STATUS, panel_code)
 
     def set_zone_bypass(
         self,
@@ -483,10 +579,8 @@ class ArmMEClient:
             payload["Latitude"] = float(latitude)
         if accuracy is not None:
             payload["Accuracy"] = float(accuracy)
-        data = self.post_json("/api/AlarmSystem/ZoneBypass", payload=payload)
-        if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected ZoneBypass payload: {data!r}")
-        return OperationResult.from_json(data)
+        data = self.post_json(_ZONE_BYPASS, payload=payload)
+        return _parse_panel_object(data, OperationResult.from_json, _ZONE_BYPASS, panel_code)
 
     def bypass_zone(
         self,
@@ -679,10 +773,8 @@ class ArmMEClient:
             "Rep": int(rep),
             "SessionId": session_id,
         }
-        data = self.post_json("/api/AlarmSystem/AwayArm", payload=payload)
-        if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected AwayArm payload: {data!r}")
-        return OperationResult.from_json(data)
+        data = self.post_json(_AWAY_ARM, payload=payload)
+        return _parse_panel_object(data, OperationResult.from_json, _AWAY_ARM, panel_code)
 
     def disarm(
         self,
@@ -704,10 +796,8 @@ class ArmMEClient:
             "Rep": int(rep),
             "SessionId": session_id,
         }
-        data = self.post_json("/api/AlarmSystem/Disarm", payload=payload)
-        if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected Disarm payload: {data!r}")
-        return OperationResult.from_json(data)
+        data = self.post_json(_DISARM, payload=payload)
+        return _parse_panel_object(data, OperationResult.from_json, _DISARM, panel_code)
 
     def stay_arm(
         self,
@@ -731,10 +821,8 @@ class ArmMEClient:
             "Rep": int(rep),
             "SessionId": session_id,
         }
-        data = self.post_json("/api/AlarmSystem/StayArm", payload=payload)
-        if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected StayArm payload: {data!r}")
-        return OperationResult.from_json(data)
+        data = self.post_json(_STAY_ARM, payload=payload)
+        return _parse_panel_object(data, OperationResult.from_json, _STAY_ARM, panel_code)
 
     # ---------- Convenience helpers ----------
 
