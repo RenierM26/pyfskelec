@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 import json
 import re
 from typing import Any
+
+_NUMBERED_STAY_FLAG = re.compile(r"StayArmed([1-9][0-9]*)")
 
 
 def _panel_flag(data: dict[str, Any], name: str, *, default: bool | None = None) -> bool:
@@ -16,6 +18,27 @@ def _panel_flag(data: dict[str, Any], name: str, *, default: bool | None = None)
     if type(value) is int and value in (0, 1):
         return bool(value)
     raise ValueError(f"Missing or invalid panel flag: {name}")
+
+
+def _optional_panel_flag(data: dict[str, Any], name: str) -> bool | None:
+    """Read a panel flag only when a non-null value was reported."""
+    return None if data.get(name) is None else _panel_flag(data, name)
+
+
+def _optional_int(data: dict[str, Any], name: str) -> int | None:
+    value = data.get(name)
+    if value is None or type(value) is int:
+        return value
+    raise ValueError(f"Invalid integer field: {name}")
+
+
+def _communicator_flags(data: dict[str, Any], name: str) -> list[bool]:
+    value = data.get(name)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(flag, bool) for flag in value):
+        raise ValueError(f"Invalid communicator flag list: {name}")
+    return list(value)
 
 
 @dataclass(frozen=True)
@@ -490,6 +513,15 @@ class PartitionStatus:
     away_armed: bool
     stay_armed1: bool
     alarmed: bool
+    _: KW_ONLY
+    additional_stay_armed: dict[int, bool | None] = field(default_factory=dict, hash=False)
+    sleep_armed: bool | None = None
+    not_ready_status: bool | None = None
+    panic_alarmed: bool | None = None
+    silent_alarmed: bool | None = None
+    burglar_alarmed: bool | None = None
+    medical_alarmed: bool | None = None
+    other_alarmed: bool | None = None
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> PartitionStatus:
@@ -499,6 +531,18 @@ class PartitionStatus:
             away_armed=_panel_flag(data, "AwayArmed"),
             stay_armed1=_panel_flag(data, "StayArmed1", default=False),
             alarmed=_panel_flag(data, "Alarmed"),
+            additional_stay_armed={
+                int(match[1]): _optional_panel_flag(data, name)
+                for name in data
+                if name != "StayArmed1" and (match := _NUMBERED_STAY_FLAG.fullmatch(name))
+            },
+            sleep_armed=_optional_panel_flag(data, "SleepArmed"),
+            not_ready_status=_optional_panel_flag(data, "NotReadyStatus"),
+            panic_alarmed=_optional_panel_flag(data, "PanicAlarmed"),
+            silent_alarmed=_optional_panel_flag(data, "SilentAlarmed"),
+            burglar_alarmed=_optional_panel_flag(data, "BurglarAlarmed"),
+            medical_alarmed=_optional_panel_flag(data, "MedicalAlarmed"),
+            other_alarmed=_optional_panel_flag(data, "OtherAlarmed"),
         )
 
 
@@ -534,6 +578,15 @@ class ZoneStatus:
 
     is_active: bool
     bypassed: bool
+    _: KW_ONLY
+    alarmed: bool | None = None
+    tamper: bool | None = None
+    armed: bool | None = None
+    supervision: bool | None = None
+    supervision_fault: bool | None = None
+    auto_bypassed: bool | None = None
+    manual_bypassed: bool | None = None
+    status: int | None = None
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> ZoneStatus:
@@ -541,6 +594,14 @@ class ZoneStatus:
         return ZoneStatus(
             is_active=_panel_flag(data, "IsActive"),
             bypassed=_panel_flag(data, "Bypassed"),
+            alarmed=_optional_panel_flag(data, "Alarmed"),
+            tamper=_optional_panel_flag(data, "Tamper"),
+            armed=_optional_panel_flag(data, "Armed"),
+            supervision=_optional_panel_flag(data, "Supervision"),
+            supervision_fault=_optional_panel_flag(data, "SupervisionFault"),
+            auto_bypassed=_optional_panel_flag(data, "AutoBypassed"),
+            manual_bypassed=_optional_panel_flag(data, "ManualBypassed"),
+            status=_optional_int(data, "Status"),
         )
 
 
@@ -575,16 +636,21 @@ class ComStatus:
     ac_fail: bool
     inputs: list[bool]
     outputs: list[bool]
-    system_voltage: str | None
+    system_voltage: str | int | float | None
     version_number: str | None
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> ComStatus:
         """Return a ComStatus parsed from an API payload."""
+        if data.get("Succeeded") is False:
+            raise ValueError("Communicator status request failed")
+        ac_fail = data.get("AcFail")
+        if ac_fail is not None and not isinstance(ac_fail, bool):
+            raise ValueError("Invalid communicator flag: AcFail")
         return ComStatus(
-            ac_fail=bool(data.get("AcFail", False)),
-            inputs=list(data.get("Inputs", []) or []),
-            outputs=list(data.get("Outputs", []) or []),
+            ac_fail=ac_fail is True,
+            inputs=_communicator_flags(data, "Inputs"),
+            outputs=_communicator_flags(data, "Outputs"),
             system_voltage=data.get("SystemVoltage"),
             version_number=data.get("VersionNumber"),
         )
