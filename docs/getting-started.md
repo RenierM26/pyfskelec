@@ -3,8 +3,9 @@
 [Project home](../README.md) · [API reference](api-reference.md) · [Home Assistant](home-assistant.md)
 
 `pyfskelec` is a synchronous Python client for the ArmME / MiFalcon cloud
-service. It requires Python 3.10 or newer and an account that already has
-access to the device. It does not connect to panels over the local network.
+service. Version `0.2.0` requires Python 3.13 or newer and an account that
+already has access to the device. It does not connect to panels over the
+local network.
 
 ## Install
 

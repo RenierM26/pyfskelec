@@ -17,8 +17,9 @@ for compatibility and panel coverage.
 
 ## Installation
 
-The published package requires Python 3.10 or newer. CI tests Python 3.13,
-3.14, and 3.15.
+Starting with `0.2.0`, `pyfskelec` requires Python 3.13 or newer. CI tests
+Python 3.13, 3.14, and 3.15. Version `0.1.4` remains installable on Python
+3.10–3.12 if you cannot upgrade Python yet.
 
 ```bash
 python -m pip install pyfskelec
@@ -26,8 +27,8 @@ python -m pip install pyfskelec
 
 This installs the [PyPI release](https://pypi.org/project/pyfskelec/). The
 guides follow `main` and may describe features that are not on PyPI yet. See
-[Unreleased changes](https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md#unreleased)
-for the difference.
+the [changelog](https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md)
+for changes by version.
 
 To try unreleased code, install the source checkout in a separate virtual
 environment:
