@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, field
+from enum import StrEnum
 import json
 import math
 import re
@@ -580,6 +581,19 @@ class ComSettingStatus:
         )
 
 
+class AlarmState(StrEnum):
+    """Transport-neutral interpretation of one partition, not an action."""
+
+    UNKNOWN = "unknown"
+    DISARMED = "disarmed"
+    ARMED_AWAY = "armed_away"
+    ARMED_STAY = "armed_stay"
+    ARMED_SLEEP = "armed_sleep"
+    ARMING = "arming"
+    ARM_FAILED = "arm_failed"
+    TRIGGERED = "triggered"
+
+
 @dataclass(frozen=True)
 class PartitionStatus:
     """Runtime status for an individual partition."""
@@ -601,11 +615,72 @@ class PartitionStatus:
     arm_failed: bool | None = None
     reset_required: bool | None = None
     exit_delay: bool | None = None
+    # The legacy bool defaults to False even when the panel omits the flag.
+    # Retain evidence separately so a newly reported False changes snapshot equality.
+    stay_armed1_reported: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.stay_armed1:
+            object.__setattr__(self, "stay_armed1_reported", True)
+
+    @property
+    def active_stay_profiles(self) -> frozenset[int]:
+        """Return all explicitly active profile numbers, including profile 1."""
+        profiles = {i for i, active in self.additional_stay_armed.items() if active}
+        if self.stay_armed1:
+            profiles.add(1)
+        return frozenset(profiles)
+
+    @property
+    def alarm_state(self) -> AlarmState:
+        """Interpret this report without assuming support for omitted flags."""
+        return self.alarm_state_for()
+
+    def alarm_state_for(self, capability: DeviceCapability | None = None) -> AlarmState:
+        """Use known panel capabilities when deciding whether all modes are off."""
+        if any(
+            (
+                self.alarmed,
+                self.panic_alarmed,
+                self.silent_alarmed,
+                self.burglar_alarmed,
+                self.medical_alarmed,
+                self.other_alarmed,
+            )
+        ):
+            return AlarmState.TRIGGERED
+
+        modes = [AlarmState.ARMED_STAY for _ in self.active_stay_profiles]
+        if self.away_armed:
+            modes.append(AlarmState.ARMED_AWAY)
+        if self.sleep_armed:
+            modes.append(AlarmState.ARMED_SLEEP)
+        if len(modes) > 1 or (self.arm_failed and (self.exit_delay or modes)):
+            return AlarmState.UNKNOWN
+        if self.arm_failed:
+            return AlarmState.ARM_FAILED
+        if self.exit_delay:
+            return AlarmState.ARMING
+        if modes:
+            return modes[0]
+        return AlarmState.DISARMED if self._all_modes_reported(capability) else AlarmState.UNKNOWN
+
+    def _all_modes_reported(self, capability: DeviceCapability | None) -> bool:
+        if not self.stay_armed1_reported:
+            return False
+        if self.sleep_armed is None and (capability is None or capability.sleep_arm):
+            return False
+        flags = self.additional_stay_armed
+        # Bound the check by the number of reported flags, not a wire-supplied index.
+        highest = max(flags, default=1)
+        if capability is not None:
+            highest = max(highest, capability.stay_arms)
+        return highest == len(flags) + 1 and all(flag is not None for flag in flags.values())
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> PartitionStatus:
         """Return a PartitionStatus parsed from an API payload."""
-        return PartitionStatus(
+        result = PartitionStatus(
             ac_fail=_panel_flag(data, "AcFail", default=False),
             away_armed=_panel_flag(data, "AwayArmed"),
             stay_armed1=_panel_flag(data, "StayArmed1", default=False),
@@ -627,6 +702,9 @@ class PartitionStatus:
             reset_required=_optional_panel_flag(data, "ResetRequired"),
             exit_delay=_optional_panel_flag(data, "ExitDelay"),
         )
+        if "StayArmed1" in data:
+            object.__setattr__(result, "stay_armed1_reported", True)
+        return result
 
 
 @dataclass(frozen=True)
@@ -741,8 +819,33 @@ class ComStatus:
         )
 
 
+class _PartitionView:
+    """Common accessors for the selected one-based partition of an HTTP snapshot."""
+
+    partition: int
+    partitions: tuple[PartitionStatus, ...]
+
+    @property
+    def selected_partition(self) -> PartitionStatus | None:
+        """Return None for a partial response, never a different partition."""
+        if 1 <= self.partition <= len(self.partitions):
+            return self.partitions[self.partition - 1]
+        return None
+
+    @property
+    def partition_available(self) -> bool:
+        """Whether the response actually contained the requested partition."""
+        return self.selected_partition is not None
+
+    @property
+    def alarm_state(self) -> AlarmState:
+        """A missing partition is unknown, not disarmed."""
+        selected = self.selected_partition
+        return selected.alarm_state if selected is not None else AlarmState.UNKNOWN
+
+
 @dataclass(frozen=True)
-class PanelSnapshot:
+class PanelSnapshot(_PartitionView):
     """Partition, zone, and communicator state read during one panel session."""
 
     device_id: int

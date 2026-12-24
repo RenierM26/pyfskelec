@@ -14,6 +14,7 @@ from .exceptions import (
 from .models import (
     AccountProfile,
     AccountSubscriptions,
+    AlarmState,
     ApiFailure,
     AppVersionInfo,
     CompanyInfo,
@@ -39,6 +40,7 @@ from .models import (
 __all__ = [
     "AccountProfile",
     "AccountSubscriptions",
+    "AlarmState",
     "ApiFailure",
     "AppVersionInfo",
     "ArmMEAuthError",

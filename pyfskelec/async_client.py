@@ -23,12 +23,14 @@ from ._controls import (
     status_path,
     validate_target,
 )
-from .client import (
+from ._protocol import (
     _CAPABILITY,
     _CLOSE_CONNECTION,
     _COM_STATUS,
+    _DEVICES,
     _OPEN_CONNECTION,
     _PARTITION_STATUS,
+    _PROPERTIES,
     _REALTIME_PROPERTIES,
     _ZONE_STATUS,
     _parse_capability,
@@ -36,8 +38,13 @@ from .client import (
     _parse_panel_object,
     _parse_panel_status,
     _parse_token_data,
+    close_payload,
+    communicator_path,
     new_session_id,
+    open_payload,
+    panel_status_path,
 )
+from ._session import PanelSessions, parse_open_info, require_close, require_open
 from .const import (
     DEFAULT_APP_VERSION,
     DEFAULT_BASE_URL,
@@ -64,6 +71,7 @@ from .models import (
     PartitionStatus,
     TokenBundle,
     ZoneStatus,
+    _PartitionView,
 )
 
 try:
@@ -78,7 +86,7 @@ _T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
-class MonitoringSnapshot:
+class MonitoringSnapshot(_PartitionView):
     """Compare reported values, not session IDs or the time of each poll."""
 
     device_id: int = field(repr=False)
@@ -125,7 +133,7 @@ class AsyncArmMEClient:
         self._lock = asyncio.Lock()
         self._token: TokenBundle | None = None
         self._expiry = 0.0
-        self._uncertain: set[int] = set()
+        self._sessions = PanelSessions()
         self._telemetry: dict[int, tuple[float, ComStatus]] = {}
 
     async def _send(
@@ -236,7 +244,7 @@ class AsyncArmMEClient:
 
     async def list_devices(self) -> list[DeviceSummary]:
         """Return the devices on the authenticated account."""
-        data = await self._metadata(f"/api/mydevices/list/{DEFAULT_CLIENT_ID}")
+        data = await self._metadata(f"{_DEVICES}/{DEFAULT_CLIENT_ID}")
         return _parse_devices(data)
 
     async def get_device_by_id(self, device_id: int) -> DeviceSummary | None:
@@ -255,7 +263,7 @@ class AsyncArmMEClient:
 
     async def get_device_properties(self, device_id: int) -> DeviceProperties:
         """Read configuration and zone names without opening the panel."""
-        endpoint = "/api/AlarmPanelConfig/GetDeviceProperties"
+        endpoint = _PROPERTIES
         data = await self._metadata(f"{endpoint}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
         if isinstance(data, dict) and data.get("Succeeded", True) is not True:
             raise ArmMERequestError("Device properties unavailable")
@@ -273,52 +281,37 @@ class AsyncArmMEClient:
             raise PanelSessionError(f"{path} not confirmed") from None
 
     async def _open(self, device: DeviceSummary, code: str) -> dict[str, Any]:
-        self._uncertain.add(device.device_id)
+        self._sessions.begin(device.device_id)
         status, data = await self._session_post(
             _OPEN_CONNECTION,
-            {
-                "deviceId": device.device_id,
-                "deviceTypeId": device.device_type_id,
-                "PanelCode": code,
-                "MobileClientId": DEFAULT_CLIENT_ID,
-                "data": json.dumps({"appVersion": DEFAULT_APP_VERSION}),
-            },
+            open_payload(
+                device.device_id,
+                device.device_type_id,
+                code,
+                DEFAULT_CLIENT_ID,
+                DEFAULT_APP_VERSION,
+            ),
         )
-        if status == 401:
-            self._uncertain.discard(device.device_id)
-            raise ArmMEAuthError("ArmME rejected the panel session credentials")
-        if status == 200 and isinstance(data, dict):
-            # DeviceOpenInfo also accepts explicit legacy integer flags.
-            succeeded = data.get("Succeeded")
-            if succeeded is True or (type(succeeded) is int and succeeded == 1):
-                return data
-            if succeeded is False or (type(succeeded) is int and succeeded == 0):
-                self._uncertain.discard(device.device_id)
-                raise ArmMERequestError("Panel session rejected")
-        raise PanelSessionError("Panel open not confirmed")
+        reply = self._sessions.opened(device.device_id, status, data)
+        require_open(reply["Succeeded"])
+        return reply
 
     async def _close(self, device_id: int) -> None:
         status, data = await self._session_post(
             _CLOSE_CONNECTION,
-            {"deviceId": device_id, "MobileClientId": DEFAULT_CLIENT_ID},
+            close_payload(device_id, DEFAULT_CLIENT_ID),
         )
-        if status != 200 or not isinstance(data, dict) or data.get("Succeeded") is not True:
-            raise PanelSessionError("Panel close not confirmed")
-        self._uncertain.discard(device_id)
+        require_close(self._sessions.closed(device_id, status, data))
 
     @asynccontextmanager
     async def _panel(self, device: DeviceSummary, code: str) -> AsyncIterator[DeviceOpenInfo]:
-        if device.device_id in self._uncertain:
-            raise PanelSessionError("Previous panel session unconfirmed; refusing to reopen")
+        self._sessions.check(device.device_id)
         await self._ensure_token()
         opening = asyncio.create_task(self._open(device, code))
         cancelled = False
         try:
             data = await _settle(opening)
-            info = _parse_panel_object(data, DeviceOpenInfo.from_json, _OPEN_CONNECTION, code)
-            if any(s is not None and not math.isfinite(s) for s in (info.ss1, info.ss2)):
-                raise ArmMERequestError("Invalid panel signal")
-            yield info
+            yield parse_open_info(data, code)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -333,14 +326,12 @@ class AsyncArmMEClient:
                     if not cancelled:
                         raise
 
-    async def _communicator(
-        self, device: DeviceSummary, suffix: str
-    ) -> tuple[ComStatus | None, bool]:
+    async def _communicator(self, device: DeviceSummary, sid: str) -> tuple[ComStatus | None, bool]:
         cached = self._telemetry.get(device.device_id)
         if cached and monotonic() - cached[0] < self._interval:
             return deepcopy(cached[1]), True
         self._telemetry.pop(device.device_id, None)
-        path = f"{_COM_STATUS}/{device.device_type_id}/{device.device_id}/{suffix}"
+        path = communicator_path(device.device_type_id, device.device_id, DEFAULT_CLIENT_ID, sid)
         data = await self._get(path, optional=True)
         if (
             not isinstance(data, dict)
@@ -402,8 +393,7 @@ class AsyncArmMEClient:
     ) -> PartitionStatus | ZoneStatus:
         validate_target(device, code, command.partition)
         async with self._lock:
-            if device.device_id in self._uncertain:
-                raise PanelSessionError("Previous panel session unconfirmed; refusing to reopen")
+            self._sessions.check(device.device_id)
             await self._ensure_token()
             cap = await self._capability(device.device_id)
             check_capability(command, device, cap)
@@ -444,10 +434,10 @@ class AsyncArmMEClient:
             raise ValueError("panel_code must be a string of digits")
         async with self._lock:
             async with self._panel(device, panel_code) as info:
-                prefix = f"{device.device_type_id}/{device.device_id}/{panel_code}"
-                suffix = f"{DEFAULT_CLIENT_ID}/0/{new_session_id()}"
+                sid = new_session_id()
+                args = (device.device_type_id, device.device_id, panel_code, DEFAULT_CLIENT_ID, sid)
                 parts = _parse_panel_status(
-                    await self._get(f"{_PARTITION_STATUS}/{prefix}/{suffix}"),
+                    await self._get(panel_status_path(*args)),
                     PartitionStatus.from_json,
                     _PARTITION_STATUS,
                     panel_code,
@@ -455,14 +445,14 @@ class AsyncArmMEClient:
                 if isinstance(parts, ApiFailure):
                     raise ArmMERequestError("Partition status unavailable")
                 zones = _parse_panel_status(
-                    await self._get(f"{_ZONE_STATUS}/{prefix}/{partition}/{suffix}"),
+                    await self._get(panel_status_path(*args, partition=partition)),
                     ZoneStatus.from_json,
                     _ZONE_STATUS,
                     panel_code,
                 )
                 if isinstance(zones, ApiFailure):
                     raise ArmMERequestError("Zone status unavailable")
-                com, cached = await self._communicator(device, suffix)
+                com, cached = await self._communicator(device, sid)
             if com is not None and not cached and self._interval:
                 self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
             return MonitoringSnapshot(

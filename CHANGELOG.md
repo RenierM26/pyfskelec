@@ -6,6 +6,11 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Added
 
+- `AlarmState`, `PartitionStatus.alarm_state_for()` and `active_stay_profiles`
+  interpret HTTPS and ArmME MQTT modes, including arming, failure and
+  conflicting reports. Track whether Stay 1 was explicitly reported.
+- Both HTTP snapshots expose `selected_partition`, `partition_available`
+  and `alarm_state`. A missing row yields unknown, not another partition.
 - Verified HTTPS controls for away, stay profiles, sleep, disarm and
   single-zone bypass on both clients. The async client also exposes
   `get_device_capability()`. Verified controls check support, skip redundant
@@ -31,6 +36,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Changed
 
+- Share HTTP protocol helpers and panel-session rules across clients.
+  Synchronous polling now closes confirmed opens on malformed metadata and
+  blocks reopening a device after an uncertain open or close, like async
+  polling. Reject failed or misnumbered partition rows.
 - Validate capability and acknowledgement flags instead of using Python
   truthiness. Malformed values such as `"false"` no longer indicate support
   or success. The low-level bypass API requires a boolean, not a truthy
