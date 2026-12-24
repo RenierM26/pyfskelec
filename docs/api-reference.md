@@ -95,7 +95,67 @@ broker. A short-lived change between HTTPS samples may not be observed.
 ## MQTT status feeds
 
 Install `pyfskelec[mqtt]` and import from `pyfskelec.mqtt`. The base package
-does not depend on Paho MQTT.
+does not depend on Paho MQTT. Both watchers are synchronous: keep consuming
+updates in a worker thread, not on an event loop. Use `contextlib.closing`
+on early exit or set a `threading.Event` passed as `stop_event`.
+
+### ArmME MQTT
+
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None)`
+yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
+discovery. The device must be enabled and `device.is_rest is False`. A missing,
+null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
+watcher rejects ineligible devices before connecting and never changes a
+device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-panel).
+
+- **Connection.** MQTT 3.1.1 over `wss://ingress.srnservices.net:8084/mqtt`
+  uses certificate and hostname verification, a fresh client ID, clean
+  session, 60-second keepalive, and the account email and password. Topics
+  use the decimal communicator serial without leading zeros, not the HTTP
+  device ID. The client subscribes at QoS 0 to the exact `Status` and `Info`
+  topics under `Dev/ArmMe/v1/Out/{serial}/`, plus `Panel` in panel mode.
+- **Requests.** After all subscriptions are acknowledged, a panel code
+  (string of digits, preserving leading zeros) opens a panel session
+  (`CON`) and requests panel status (`PST`). Both modes request communicator
+  information (`Info`). These requests use `Dev/ArmMe/v1/In/{serial}/` at
+  QoS 2 without retention. In panel mode, `CON` resends the code every
+  170 seconds to renew the session. With `panel_code=None`, no panel topic
+  is subscribed to or published on. Neither mode sends alarm-control or
+  configuration commands. Closing the watcher disconnects the MQTT client.
+- **State.** `update.snapshot` is an `ArmMEMqttSnapshot` of values reported
+  on this connection. Panel mode waits for at least one partition or zone
+  row; a connection acknowledgement or communicator data alone is not
+  sufficient. Communicator-only mode waits for a recognized communicator
+  value. Retained, malformed and unchanged state messages are ignored.
+  This is a stream of changes, not a complete inventory or an event log.
+- **Failures.** `timeout` applies separately to the socket connection, the
+  first state and each renewal reply. A rejected connection, subscription
+  or panel session, a failed request, or timeout raises `ArmMERequestError`
+  and ends the stream. No automatic retries on those errors. A lost broker
+  connection after startup emits `available=False` with `snapshot=None`
+  and ends iteration by default. A positive `reconnect_delay` waits that
+  many seconds before reconnecting with a fresh state cache. The first
+  failed startup on reconnect ends iteration. There is no automatic HTTPS
+  fallback.
+
+| Snapshot field | Meaning |
+| --- | --- |
+| `device_id` | The selected device's HTTP ID |
+| `partitions` | `PST` rows keyed by reported `IND`. Each `MqttPartitionStatus` includes the raw `status` word (`STA`), arm modes, alarm flags, readiness, `arm_failed`, `ac_fail` and `battery_failure`. |
+| `zones` | `ZST` rows keyed by reported `IND`, not positions within an HTTPS partition. Each `MqttZoneStatus` includes `status`, activity, alarm, bypass flags, `battery_low`, tamper and supervision fault. |
+| `communicator` | `MqttCommunicatorStatus`: raw voltage and signal values, carrier, link, Wi-Fi and serial state, firmware version and indexed inputs, outputs and communicator zones. These zones are separate from panel zones. Missing values remain unknown. |
+
+Each delta replaces only the reported rows or fields. Do not assume the
+indices are contiguous. ArmME interprets the second stay bit as sleep on
+some panels, so `additional_stay_armed[2]` and `sleep_armed` can overlap.
+Use the panel's supported modes to interpret the flags.
+
+This experimental profile follows the ArmME 5.2.9 Android app (build 1524),
+including its connection lifecycle and status decoding. It has been tested
+with synthetic messages and a local TLS WebSocket broker, not with a live
+ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
+
+### Separately provisioned feed
 
 - `MqttBroker(host, *, port=8883, username=None, password=None, client_id="", tls_context=None)`
   uses certificate and hostname verification. The default uses trusted
@@ -118,9 +178,7 @@ connect and, separately, to waiting for the first complete state. Rejected
 connections or subscriptions, a timeout, and disconnect before the initial
 state raise `ArmMERequestError`. A later disconnect emits one unavailable
 update and ends iteration. Handle retries or fall back to the HTTPS watcher
-in the caller. Consume promptly to service the connection; close the
-iterator (for example, with `contextlib.closing`) on early exit or signal it
-with a `threading.Event`.
+in the caller.
 
 Retained messages are ignored by default. Only accept them if the
 deployment defines how to handle stale data. A broker connection or

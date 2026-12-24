@@ -106,7 +106,7 @@ class DeviceSummary:
     com_type_name: str
     com_type_id: int
     enabled: bool
-    is_rest: bool
+    is_rest: bool | None
     partition_access: list[PartitionAccess]
     version_com: str | None
     version_panel: str | None
@@ -131,8 +131,9 @@ class DeviceSummary:
             device_type_id=int(data.get("DeviceTypeId", 0)),
             com_type_name=str(data.get("ComTypeName", "")),
             com_type_id=int(data.get("ComTypeId", 0)),
-            enabled=bool(data.get("Enabled", False)),
-            is_rest=bool(data.get("IsRest", False)),
+            enabled=_optional_panel_flag(data, "Enabled") is True,
+            # Unknown transport metadata must not opt a device into MQTT.
+            is_rest=data.get("IsRest") if isinstance(data.get("IsRest"), bool) else None,
             partition_access=partition_access,
             version_com=data.get("VersionCom"),
             version_panel=data.get("VersionPanel"),

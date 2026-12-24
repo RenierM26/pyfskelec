@@ -1,0 +1,239 @@
+"""ArmME v1 status messages. No broker I/O or account credentials here."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+import json
+from typing import Any, TypeVar
+
+from .exceptions import ArmMERequestError
+from .models import PartitionStatus, ZoneStatus
+
+_Status = TypeVar("_Status")
+_Value = TypeVar("_Value", int, str, bool)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MqttPartitionStatus(PartitionStatus):
+    """Partition flags plus the original PST status word."""
+
+    status: int
+    arm_failed: bool
+    battery_failure: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class MqttZoneStatus(ZoneStatus):
+    """Zone flags plus the low-battery bit reported in ZST."""
+
+    battery_low: bool
+
+
+@dataclass(frozen=True)
+class MqttCommunicatorStatus:
+    """Reported communicator values, not inferred panel zones or HTTPS units."""
+
+    voltage: int | None = None
+    voltage_usb: int | None = None
+    voltage_battery: int | None = None
+    gsm_signal_strength: int | None = None
+    gsm_carrier_mode: str | None = None
+    gsm_carrier: str | None = None
+    panel_serial_state: str | None = None
+    wifi_connected: bool | None = None
+    wifi_server: bool | None = None
+    active_link: int | None = None
+    firmware_version: str | None = None
+    inputs: dict[int, bool] = field(default_factory=dict)
+    outputs: dict[int, bool] = field(default_factory=dict)
+    zones: dict[int, bool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ArmMEMqttSnapshot:
+    """Only values seen on this connection, keyed by the reported indices."""
+
+    device_id: int = field(repr=False)
+    partitions: dict[int, MqttPartitionStatus] = field(default_factory=dict)
+    zones: dict[int, MqttZoneStatus] = field(default_factory=dict)
+    communicator: MqttCommunicatorStatus = field(default_factory=MqttCommunicatorStatus)
+
+
+@dataclass(frozen=True)
+class ArmMEMqttUpdate:
+    """One changed state, or a lost connection when snapshot is None."""
+
+    snapshot: ArmMEMqttSnapshot | None
+
+    @property
+    def available(self) -> bool:
+        """Return whether this update contains state from the current connection."""
+        return self.snapshot is not None
+
+
+def _partition(word: int) -> MqttPartitionStatus:
+    # ArmME 5.2.9 PanelNotifier.updatePanelInfoFromMQTT. The app's sleep
+    # action also tests the second partial-arm bit, depending on panel type.
+    return MqttPartitionStatus(
+        status=word,
+        away_armed=bool(word & 0x03),
+        stay_armed1=bool(word & 0x04),
+        additional_stay_armed={2: bool(word & 0x08), 3: bool(word & 0x10), 4: bool(word & 0x20)},
+        sleep_armed=bool(word & 0x48),
+        arm_failed=bool(word & 0x80),
+        alarmed=bool(word & 0x100),
+        panic_alarmed=bool(word & 0x200),
+        silent_alarmed=bool(word & 0x400),
+        burglar_alarmed=bool(word & 0x800),
+        medical_alarmed=bool(word & 0x1000),
+        other_alarmed=bool(word & 0x6000),
+        not_ready_status=bool(word & 0x8000),
+        ac_fail=bool(word & 0x40000),
+        battery_failure=bool(word & 0x80000),
+    )
+
+
+def _zone(word: int) -> MqttZoneStatus:
+    # PanelNotifier.updatePanelZoneStatusFromMQTT, not the REST Status field.
+    return MqttZoneStatus(
+        status=word,
+        is_active=bool(word & 1),
+        alarmed=bool(word & 2),
+        manual_bypassed=bool(word & 4),
+        auto_bypassed=bool(word & 8),
+        bypassed=bool(word & 12),
+        battery_low=bool(word & 16),
+        tamper=bool(word & 32),
+        supervision_fault=bool(word & 64),
+    )
+
+
+def _rows(rows: object, decode: Callable[[int], _Status]) -> dict[int, _Status]:
+    if not isinstance(rows, list):
+        raise ValueError
+    result: dict[int, _Status] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError
+        index, word = row.get("IND"), row.get("STA")
+        if type(index) is not int or not 1 <= index <= 65535 or index in result:
+            raise ValueError
+        if type(word) is not int or not 0 <= word <= 0xFFFFFFFF:
+            raise ValueError
+        result[index] = decode(word)
+    return result
+
+
+def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapshot:
+    if "CON" in data:
+        connection = data["CON"]
+        if not isinstance(connection, dict):
+            raise ArmMERequestError("Invalid MQTT panel connection response")
+        status, error = connection.get("STA"), connection.get("ERR")
+        # The app accepts ERR 2 only on an already connected panel.
+        if (
+            (status is not None and status is not True)
+            or (error is not None and type(error) is not int)
+            or (error not in (None, 0, -1) and not (status is True and error == 2))
+        ):
+            raise ArmMERequestError("MQTT panel connection refused or closed")
+
+    # Construct both changes before replacing either map. A malformed frame
+    # must never leave a partly applied partition/zone update behind.
+    return replace(
+        previous,
+        partitions=previous.partitions | _rows(data.get("PST", []), _partition),
+        zones=previous.zones | _rows(data.get("ZST", []), _zone),
+    )
+
+
+def _value(data: dict[str, Any], key: str, kind: type[_Value], old: _Value | None) -> _Value | None:
+    value = data.get(key)
+    if value is None:
+        return old
+    if type(value) is not kind:
+        raise ValueError
+    return value
+
+
+def _channels(
+    data: dict[str, Any], pattern: str, count: int, old: dict[int, bool]
+) -> dict[int, bool]:
+    result = old.copy()
+    for index in range(1, count + 1):
+        value = _value(data, pattern.format(index), bool, None)
+        if value is not None:
+            result[index] = value
+    return result
+
+
+def _status(old: MqttCommunicatorStatus, data: dict[str, Any]) -> MqttCommunicatorStatus:
+    return replace(
+        old,
+        voltage=_value(data, "VIN", int, old.voltage),
+        voltage_usb=_value(data, "VUS", int, old.voltage_usb),
+        voltage_battery=_value(data, "VBA", int, old.voltage_battery),
+        gsm_signal_strength=_value(data, "GSS", int, old.gsm_signal_strength),
+        gsm_carrier_mode=_value(data, "GCM", str, old.gsm_carrier_mode),
+        gsm_carrier=_value(data, "GNW", str, old.gsm_carrier),
+        panel_serial_state=_value(data, "PAN", str, old.panel_serial_state),
+        wifi_connected=_value(data, "WIC", bool, old.wifi_connected),
+        wifi_server=_value(data, "WIS", bool, old.wifi_server),
+        active_link=_value(data, "ALI", int, old.active_link),
+        inputs=_channels(data, "I{}H", 7, old.inputs),
+        outputs=_channels(data, "O{}A", 2, old.outputs),
+        zones=_channels(data, "Z{}A", 3, old.zones),
+    )
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+class ArmMEFeed:
+    """Merge one serial's live deltas. Create a fresh cache for each connection."""
+
+    def __init__(self, device_id: int, serial: str, *, panel: bool) -> None:
+        self._snapshot = ArmMEMqttSnapshot(device_id)
+        self.panel_replies = 0
+        self._panel = panel
+        self.request_topic = f"Dev/ArmMe/v1/In/{serial}"
+        root = f"Dev/ArmMe/v1/Out/{serial}"
+        self.topics: tuple[str, ...] = (f"{root}/Status", f"{root}/Info")
+        if panel:
+            self.topics += (f"{root}/Panel",)
+
+    def decode(self, topic: str, payload: bytes) -> ArmMEMqttSnapshot | None:
+        """Ignore unrelated, malformed and duplicate messages without losing state."""
+        if topic not in self.topics:
+            return None
+        old = self._snapshot
+        try:
+            data = json.loads(payload.decode("utf-8"), object_pairs_hook=_object)
+            if not isinstance(data, dict):
+                return None
+            if topic.endswith("/Panel"):
+                new = _panel(old, data)
+                # A renewal can be acknowledged without a change of state.
+                if data.get("PST") or data.get("ZST") or data.get("CON", {}).get("STA") is True:
+                    self.panel_replies += 1
+            elif topic.endswith("/Status"):
+                new = replace(old, communicator=_status(old.communicator, data))
+            else:
+                # Do not retain SIM, IMEI, MAC or other identifiers from Info.
+                firmware = _value(data, "FWV", str, old.communicator.firmware_version)
+                new = replace(
+                    old, communicator=replace(old.communicator, firmware_version=firmware)
+                )
+        except (ValueError, RecursionError):
+            return None
+        if new == old:
+            return None
+        self._snapshot = new
+        if self._panel and not (new.partitions or new.zones):
+            return None
+        return new

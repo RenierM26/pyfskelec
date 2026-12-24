@@ -85,13 +85,66 @@ This is **HTTPS polling, not vendor MQTT or an alarm event log**. Short-lived
 transitions between samples can be missed. See the
 [watcher reference](api-reference.md#snapshots-and-watching) for retry behavior.
 
+## Watch an ArmME MQTT panel
+
+Use this experimental watcher **only** for an enabled device that discovery
+explicitly reports as `IsRest: false`. Use [HTTPS polling](#watch-for-state-changes)
+for REST devices. Installing the extra does not enable MQTT on a panel.
+
+From the source checkout:
+
+```bash
+python -m pip install '.[mqtt]'
+```
+
+The SDK handles the ArmME broker, topics and message decoding. It uses the
+account email and password for MQTT, **not** the HTTPS access token. The
+panel code is sent over the verified connection to open the panel session
+and renew it every 170 seconds. Pass `panel_code=None` instead to watch only
+the communicator without sending a panel code.
+
+```python
+from contextlib import closing
+from getpass import getpass
+
+import requests
+
+from pyfskelec import ArmMEClient
+from pyfskelec.mqtt import watch_armme_panel
+
+email = input("Account email: ")
+password = getpass("Account password: ")
+with requests.Session() as session:
+    client = ArmMEClient(session=session)
+    client.login_password(email, password)
+    device = client.get_device_by_serial(input("Panel serial: "))
+
+if device is None or not device.enabled or device.is_rest is not False:
+    raise SystemExit("No eligible ArmME MQTT device found.")
+
+with closing(
+    watch_armme_panel(device, email=email, password=password, panel_code=getpass("Panel code: "))
+) as updates:
+    for update in updates:
+        state = update.snapshot
+        if state is None:
+            print("MQTT disconnected.")
+            break
+        print(f"Reported so far: {len(state.partitions)} partitions, {len(state.zones)} zones.")
+```
+
+Unlike an HTTPS snapshot, an MQTT update can contain **only some** of the
+partitions or zones. A missing entry is unknown, not disarmed or inactive.
+Keep reading promptly to service the connection, and do not log login data,
+panel codes, topics or payloads. See the [ArmME MQTT reference](api-reference.md#armme-mqtt)
+for retry and error behavior and what has been tested.
+
 ## Watch a provisioned MQTT feed
 
-Install `pyfskelec[mqtt]` if you already have an authorized MQTT 3.1.1
-status feed. You need the broker address, TLS trust, subscription access
-to exact topics, and a decoder for the feed's documented payload. This
-does not enable MQTT on a communicator or discover the ArmME app's broker.
-Use the HTTPS watcher when those details are unavailable.
+If you have a separate MQTT 3.1.1 status feed, use the same optional
+`mqtt` extra with `watch_mqtt_panel()`. Supply that broker's address, TLS
+trust, subscription access to exact topics, and a decoder for its payload.
+Do not use ArmME account credentials with a third-party broker.
 
 ```python
 from contextlib import closing

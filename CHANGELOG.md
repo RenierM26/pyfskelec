@@ -11,9 +11,20 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 - `watch_panel()` polls for state and availability changes and backs off on
   failed reads after confirmed session cleanup. It does not use vendor MQTT
   or provide an alarm event history.
-- The optional `mqtt` extra can subscribe to a separately provisioned MQTT 3.1.1
-  status feed over TLS. The caller supplies the exact topics and decoder. It
-  does not provision an ArmME broker connection or send panel commands.
+- The optional `mqtt` extra adds an experimental `watch_armme_panel()` for
+  enabled devices reporting `IsRest: false`. It connects over secure WebSockets,
+  requests and merges live status, renews the panel session, and optionally
+  reconnects after a lost stream. Pass `panel_code=None` for communicator
+  data only. No alarm-control or settings commands are sent.
+- `watch_mqtt_panel()` remains a subscribe-only option for a separate MQTT
+  3.1.1 feed over TLS with caller-supplied topics and decoder.
+
+### Changed
+
+- `DeviceSummary.is_rest` is now `None` when `IsRest` is absent, null or not
+  a boolean. Only explicit `False` qualifies for ArmME MQTT. Discovery treats
+  missing or null `Enabled` as disabled and validates other values as booleans
+  or legacy 0/1 flags.
 
 ## 0.2.0
 
