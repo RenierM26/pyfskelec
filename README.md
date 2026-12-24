@@ -11,7 +11,7 @@ Unofficial Python client for ArmME / MiFalcon alarm systems. It is used by the [
 ## Features
 
 - Password and refresh-token authentication against the `/Token` endpoint
-- Device discovery: list devices, fetch capabilities, properties, and company branding
+- Device discovery: list devices, fetch capabilities, properties, realtime communicator readings, and company branding
 - Connection control: open/close session, ping the panel, retrieve COM status
 - Alarm-system polling helpers: partitions, zones, and COM settings status
 - Push registration helper

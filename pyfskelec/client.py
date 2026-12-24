@@ -44,6 +44,7 @@ from .models import (
     DeviceNotificationSubscriptions,
     DeviceOpenInfo,
     DeviceProperties,
+    DeviceRealtimeProperties,
     DeviceSummary,
     OperationResult,
     PartitionStatus,
@@ -54,6 +55,7 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+_REALTIME_PROPERTIES = "/api/AlarmPanelConfig/GetDeviceRealtimeProperties"
 _OPEN_CONNECTION = "/api/DeviceConnection/Open"
 _PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
 _ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
@@ -63,6 +65,7 @@ _AWAY_ARM = "/api/AlarmSystem/AwayArm"
 _DISARM = "/api/AlarmSystem/Disarm"
 _STAY_ARM = "/api/AlarmSystem/StayArm"
 _PANEL_PRIVATE_ENDPOINTS = (
+    _REALTIME_PROPERTIES,
     _OPEN_CONNECTION,
     _PARTITION_STATUS,
     _ZONE_STATUS,
@@ -426,6 +429,11 @@ class ArmMEClient:
             f"/api/AlarmPanelConfig/GetDeviceProperties/{self.client_id}/{int(device_id)}"
         )
         return DeviceProperties.from_json(data)
+
+    def get_device_realtime_properties(self, device_id: int) -> DeviceRealtimeProperties:
+        """Read current communicator properties without a panel code or session."""
+        data = self.get_json(f"{_REALTIME_PROPERTIES}/{int(device_id)}")
+        return _parse_panel_object(data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES)
 
     def get_company_info_for_device(self, device_id: int) -> CompanyInfo:
         """GET /api/company/GetCompanyInfoForDevice/{device_id}."""

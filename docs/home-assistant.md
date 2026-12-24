@@ -28,9 +28,12 @@ integration must update its requirement and ship an integration release.
 ## Panel and firmware coverage
 
 The status models are based on fields read by the ArmME Android app and tested
-with synthetic responses. The app comparison does not establish support on all
-panels or firmware versions. The additional read operations named
-`GetDeviceRealtimeProperties`, `PanelOutputStatus`, and `ZonePartitionStatus`
-are not exposed by this library. Before adding them, verify support and
-response shapes with redacted fixtures from supported panels. Remove account
-details, session IDs, device identifiers, and panel codes before sharing a fixture.
+with synthetic responses. The realtime-properties shape was also verified
+against one panel without opening a panel session. Neither check establishes
+support on all panels or firmware versions.
+
+`PanelOutputStatus` and `ZonePartitionStatus` were not advertised by the
+tested panel and are not exposed by the library. Before adding those reads,
+verify support and response shapes using redacted fixtures from panels that
+advertise them. Remove account details, session IDs, device identifiers,
+and panel codes before sharing a fixture.

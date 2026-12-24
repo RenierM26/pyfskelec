@@ -4,10 +4,25 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, field
 import json
+import math
 import re
-from typing import Any
+from typing import Any, TypeVar
 
 _NUMBERED_STAY_FLAG = re.compile(r"StayArmed([1-9][0-9]*)")
+_REALTIME_PROPERTY_KEYS = frozenset(
+    {
+        "AlwaysAvailableEnabled",
+        "SS1",
+        "SS2",
+        "SerialProtocol",
+        "SerialReady",
+        "SerialState",
+        "SigFoxEnabled",
+        "VersionNumber",
+        "WirelessEnabled",
+    }
+)
+_Scalar = TypeVar("_Scalar", bool, int, str)
 
 
 def _panel_flag(data: dict[str, Any], name: str, *, default: bool | None = None) -> bool:
@@ -30,6 +45,28 @@ def _optional_int(data: dict[str, Any], name: str) -> int | None:
     if value is None or type(value) is int:
         return value
     raise ValueError(f"Invalid integer field: {name}")
+
+
+def _optional_scalar(data: dict[str, Any], name: str, expected: type[_Scalar]) -> _Scalar | None:
+    value = data.get(name)
+    if value is None or type(value) is expected:
+        return value
+    raise ValueError(f"Invalid realtime property: {name}")
+
+
+def _optional_signal(data: dict[str, Any], name: str) -> float | None:
+    value = data.get(name)
+    if value is None:
+        return None
+    if type(value) in (int, float):
+        try:
+            signal = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(signal):
+                return signal
+    raise ValueError(f"Invalid realtime signal: {name}")
 
 
 def _communicator_flags(data: dict[str, Any], name: str) -> list[bool]:
@@ -374,6 +411,40 @@ class DeviceProperties:
             always_available_enabled=data.get("AlwaysAvailableEnabled"),
             wireless_enabled=data.get("WirelessEnabled"),
             sigfox_enabled=data.get("SigFoxEnabled"),
+        )
+
+
+@dataclass(frozen=True)
+class DeviceRealtimeProperties:
+    """Communicator readings returned without opening a panel session."""
+
+    always_available_enabled: bool | None = None
+    ss1: float | None = None
+    ss2: float | None = None
+    serial_protocol: str | None = None
+    serial_ready: bool | None = None
+    serial_state: int | None = None
+    sigfox_enabled: bool | None = None
+    version_number: str | None = None
+    wireless_enabled: bool | None = None
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> DeviceRealtimeProperties:
+        """Parse a realtime response, keeping omitted and null values unknown."""
+        if "Succeeded" in data and data["Succeeded"] is not True:
+            raise ValueError("Realtime properties request failed")
+        if _REALTIME_PROPERTY_KEYS.isdisjoint(data):
+            raise ValueError("No recognized realtime properties")
+        return DeviceRealtimeProperties(
+            always_available_enabled=_optional_scalar(data, "AlwaysAvailableEnabled", bool),
+            ss1=_optional_signal(data, "SS1"),
+            ss2=_optional_signal(data, "SS2"),
+            serial_protocol=_optional_scalar(data, "SerialProtocol", str),
+            serial_ready=_optional_scalar(data, "SerialReady", bool),
+            serial_state=_optional_scalar(data, "SerialState", int),
+            sigfox_enabled=_optional_scalar(data, "SigFoxEnabled", bool),
+            version_number=_optional_scalar(data, "VersionNumber", str),
+            wireless_enabled=_optional_scalar(data, "WirelessEnabled", bool),
         )
 
 

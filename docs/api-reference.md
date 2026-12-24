@@ -16,6 +16,7 @@ synchronous and use a `requests.Session`. Pass a session to
 | `get_device_by_id(device_id)`, `get_device_by_serial(serial_no)` | Matching `DeviceSummary` or `None` |
 | `get_device_capability(device_id)` | `DeviceCapability` |
 | `get_device_properties(device_id)` | `DeviceProperties`, including configured names in `.names` |
+| `get_device_realtime_properties(device_id)` | [`DeviceRealtimeProperties`](#devicerealtimeproperties); no panel code or session required |
 | `get_company_info_for_device(device_id)` | `CompanyInfo` |
 | `get_account_profile()` | `AccountProfile` |
 | `get_app_versions()` | `AppVersionInfo` |
@@ -53,6 +54,32 @@ for every confirmed session.
 Use the snake-case attributes on the returned dataclasses. If you already
 have a JSON object, use the model's `from_json()` method. Examples below use
 synthetic input and do not make HTTP requests.
+
+### DeviceRealtimeProperties
+
+After logging in, call `get_device_realtime_properties(device_id)` for
+communicator readings. Unlike partition and zone reads, this does not need
+a panel code or a connection opened with `start_session()`. Use
+`get_device_properties()` instead for configured names and other metadata.
+
+- `ss1` and `ss2` are finite JSON numbers returned as floats without unit conversion.
+- `serial_protocol` and `version_number` are strings. `serial_state` is the reported integer; the SDK does not interpret it.
+- `serial_ready`, `always_available_enabled`, `sigfox_enabled`, and `wireless_enabled` are booleans.
+
+Omitted or null fields are `None`, distinct from `False` and zero. A response
+must contain at least one recognized field. A failed or malformed response
+raises `ArmMERequestError` when read through the client.
+
+```python
+from pyfskelec import DeviceRealtimeProperties
+
+link = DeviceRealtimeProperties.from_json(
+    {"SS1": 12.5, "SerialReady": False, "VersionNumber": "example-version"}
+)
+assert link.ss1 == 12.5
+assert link.serial_ready is False
+assert link.ss2 is None
+```
 
 ### PartitionStatus
 
