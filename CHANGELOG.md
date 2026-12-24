@@ -4,6 +4,14 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.0) — 2026-12-24
+
+**Upgrading from 0.2.0:** Python 3.13 or newer is still required. The base
+install keeps its existing dependencies. Install `pyfskelec[async]` for
+native aiohttp support or `pyfskelec[mqtt]` for optional MQTT monitoring.
+Use a boolean for zone bypass. If a command is unconfirmed, check the
+panel state rather than resending it.
+
 ### Added
 
 - `AlarmState`, `PartitionStatus.alarm_state_for()` and `active_stay_profiles`
@@ -50,9 +58,7 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
   missing or null `Enabled` as disabled and validates other values as booleans
   or legacy 0/1 flags.
 
-## 0.2.0
-
-<!-- Set the release date when 0.2.0 is published. -->
+## [0.2.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.2.0) — 2026-12-24
 
 **Upgrading from 0.1.4:** `0.2.0` requires Python 3.13 or newer. If you
 cannot upgrade from Python 3.10–3.12, stay on `0.1.4`. Runtime dependencies

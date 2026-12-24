@@ -2,16 +2,20 @@
 
 [Project home](../README.md) · [API reference](api-reference.md) · [Home Assistant](home-assistant.md)
 
-`pyfskelec` is a synchronous Python client for the ArmME / MiFalcon cloud
-service. Version `0.2.0` requires Python 3.13 or newer and an account that
-already has access to the device. It does not connect to panels over the
-local network.
+`pyfskelec` provides synchronous and optional async Python clients for the
+ArmME / MiFalcon cloud service. Version `0.3.0` requires Python 3.13 or newer
+and an account that already has access to the device. It does not connect
+to panels over the local network.
 
 ## Install
 
 ```bash
 python -m pip install pyfskelec
 ```
+
+For the [async client](api-reference.md#async-https-monitoring), install
+`pyfskelec[async]`. For [MQTT monitoring](api-reference.md#mqtt-status-feeds),
+install `pyfskelec[mqtt]`. Neither extra is required for synchronous HTTPS.
 
 The PyPI release may be older than this repository. If you need to test the
 exact code these guides describe, [install the source checkout](../README.md#installation)
