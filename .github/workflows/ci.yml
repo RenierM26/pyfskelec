@@ -41,7 +41,7 @@ jobs:
       - name: Formatting
         run: python -m ruff format --check .
       - name: Codespell
-        run: codespell pyfskelec tests scripts docs setup.py README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
+        run: codespell pyfskelec tests scripts docs README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
       - name: mypy
         run: python -m mypy .
       - name: Pyright

@@ -18,7 +18,7 @@ python -m pytest
 python -m pip check
 python -m ruff check .
 python -m ruff format --check .
-codespell pyfskelec tests scripts docs setup.py README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
+codespell pyfskelec tests scripts docs README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
 python -m mypy .
 python -m pyright pyfskelec
 python -m pip_audit --progress-spinner off --skip-editable
@@ -39,6 +39,9 @@ python -m twine check --strict dist/*
 ```
 
 ## Check release artifacts locally
+
+The package metadata, including the release version, lives in the
+`[project]` section of [pyproject.toml](pyproject.toml).
 
 CI and the release workflow use the same Python 3.14 build, strict Twine
 check, and installed-wheel smoke test. The release workflow also requires
