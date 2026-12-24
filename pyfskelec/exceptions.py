@@ -23,5 +23,9 @@ class CommandRejectedError(ArmMERequestError):
     """The device does not support the requested operation or explicitly rejected it."""
 
 
+class PanelOpenRejectedError(CommandRejectedError):
+    """Open was explicitly refused before a panel session or command began."""
+
+
 class CommandUnconfirmedError(ArmMERequestError):
     """The requested outcome was not confirmed. Do not automatically repeat the write."""

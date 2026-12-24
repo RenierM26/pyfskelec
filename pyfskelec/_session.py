@@ -14,7 +14,7 @@ from ._protocol import _CLOSE_CONNECTION, _OPEN_CONNECTION, _parse_panel_object
 from .exceptions import (
     ArmMEAuthError,
     ArmMERequestError,
-    CommandRejectedError,
+    PanelOpenRejectedError,
     PanelSessionError,
 )
 from .models import DeviceOpenInfo, OperationResult, _panel_flag
@@ -69,7 +69,7 @@ class PanelSessions:
 
 def require_open(accepted: bool) -> None:
     if not accepted:
-        raise CommandRejectedError(f"POST {_OPEN_CONNECTION} rejected: session not confirmed")
+        raise PanelOpenRejectedError(f"POST {_OPEN_CONNECTION} rejected: session not confirmed")
 
 
 def require_close(result: OperationResult) -> None:

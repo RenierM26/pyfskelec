@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Expose `PanelOpenRejectedError`, a `CommandRejectedError` subclass, for an
+  explicitly refused Open during snapshots and verified controls. Both HTTP
+  clients distinguish this from a rejected action or an uncertain session.
+
 - Honor ArmME's panel-wide `Partition: -1` access marker for verified
   HTTPS zone bypass and partition controls on both clients. Use
   `DeviceSummary.has_partition_access()` to check the same scope before

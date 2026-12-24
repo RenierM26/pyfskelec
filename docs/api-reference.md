@@ -204,6 +204,10 @@ Only a matching status and confirmed session close result in a return value.
 The existing synchronous low-level actions still return acknowledgements,
 not verified state. Avoid HTTP middleware that retries POST requests.
 
+- `PanelOpenRejectedError` (a `CommandRejectedError` subclass, importable from
+  `pyfskelec`) indicates an explicit negative Open acknowledgement during a
+  snapshot or verified control. No action was sent. Check the panel code and
+  access before trying again; a refusal alone does not prove the code is wrong.
 - `CommandRejectedError` indicates a failed precondition or an explicit
   rejection. `CommandUnconfirmedError` means the write may have taken effect:
   check current status before deciding what to do. **Do not replay the command.**
