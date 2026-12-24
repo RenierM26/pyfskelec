@@ -470,3 +470,62 @@ async def test_invalid_inputs_do_not_open(monkeypatch: pytest.MonkeyPatch) -> No
                 with pytest.raises(ValueError):
                     AsyncArmMEClient(session, **kwargs)
         assert cloud.calls == ["Token"]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"ZoneId": 2}],
+        [{"ZoneId": 2}, {"ZoneId": 1}],
+        [{"ZoneId": 1}, {"ZoneId": 1}],
+        *([{"ZoneId": bad}] for bad in (None, True, 0, "1", 1.0)),
+        [{"Succeeded": False}],
+    ],
+)
+@_run
+async def test_invalid_zone_rows_close_without_publishing(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ZoneStatus"] = [
+            [dict(row, IsActive=True, Bypassed=True, Tamper=True) for row in rows]
+        ]
+        with pytest.raises(ArmMERequestError, match=r"zone ordering|Zone status"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Open", "PartitionStatusAll", "ZoneStatus", "Close"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+
+
+@_run
+async def test_ordered_and_legacy_zone_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ZoneStatus"] = [
+            [
+                {"ZoneId": 1, "IsActive": True, "Bypassed": False},
+                {"ZoneId": 2, "IsActive": False, "Bypassed": True},
+            ],
+            [{"IsActive": True, "Bypassed": False}],
+        ]
+        current = await client.read_snapshot(_DEVICE, _CODE)
+        assert [zone.bypassed for zone in current.zones] == [False, True]
+        legacy = await client.read_snapshot(_DEVICE, _CODE)
+        assert legacy.zones == current.zones[:1]
+
+
+@pytest.mark.parametrize("success", [True, False])
+@_run
+async def test_session_guard_after_cancelled_close(
+    monkeypatch: pytest.MonkeyPatch, success: bool
+) -> None:
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.pause_at = "Close"
+        cloud.replies["Close"] = [{"Succeeded": success}]
+        task = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
+        await cloud.started.wait()
+        task.cancel()
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client.panel_session_pending(_DEVICE.device_id) is not success
+        assert not client.panel_session_pending(99)
+        assert cloud.calls.count("Close") == 1

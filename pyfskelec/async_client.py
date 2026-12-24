@@ -136,6 +136,14 @@ class AsyncArmMEClient:
         self._sessions = PanelSessions()
         self._telemetry: dict[int, tuple[float, ComStatus]] = {}
 
+    def panel_session_pending(self, device_id: int) -> bool:
+        """Return whether an Open is in progress or still needs confirmed cleanup.
+
+        Check after awaiting a transaction (including cancellation) before
+        replacing this client. A true result is not permission to retry Close.
+        """
+        return self._sessions.pending(device_id)
+
     async def _send(
         self,
         method: str,
