@@ -85,6 +85,32 @@ This is **HTTPS polling, not vendor MQTT or an alarm event log**. Short-lived
 transitions between samples can be missed. See the
 [watcher reference](api-reference.md#snapshots-and-watching) for retry behavior.
 
+## Watch a provisioned MQTT feed
+
+Install `pyfskelec[mqtt]` if you already have an authorized MQTT 3.1.1
+status feed. You need the broker address, TLS trust, subscription access
+to exact topics, and a decoder for the feed's documented payload. This
+does not enable MQTT on a communicator or discover the ArmME app's broker.
+Use the HTTPS watcher when those details are unavailable.
+
+```python
+from contextlib import closing
+
+from pyfskelec.mqtt import MqttBroker, watch_mqtt_panel
+
+from my_panel_adapter import decode_panel_state  # Your feed's adapter.
+
+broker = MqttBroker("broker.example.com")
+with closing(
+    watch_mqtt_panel(broker, ("example/site/panel/state",), decode_panel_state, device_id=42)
+) as updates:
+    for update in updates:
+        print("Got a panel state." if update.available else "MQTT feed disconnected.")
+```
+
+The broker and topic above are examples, not FSK endpoints. See the
+[MQTT reference](api-reference.md#mqtt-status-feeds) for TLS and retry behavior.
+
 ## Command-line helper
 
 ```bash

@@ -11,6 +11,9 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 - `watch_panel()` polls for state and availability changes and backs off on
   failed reads after confirmed session cleanup. It does not use vendor MQTT
   or provide an alarm event history.
+- The optional `mqtt` extra can subscribe to a separately provisioned MQTT 3.1.1
+  status feed over TLS. The caller supplies the exact topics and decoder. It
+  does not provision an ArmME broker connection or send panel commands.
 
 ## 0.2.0
 

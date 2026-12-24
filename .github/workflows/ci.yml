@@ -24,7 +24,7 @@ jobs:
           python-version: "${{ matrix.python-version }}"
       - name: Install test dependencies
         env:
-          TEST_EXTRAS: ${{ matrix.python-version == '3.14' && 'test,coverage' || 'test' }}
+          TEST_EXTRAS: ${{ matrix.python-version == '3.14' && 'test,coverage,mqtt' || 'test,mqtt' }}
         run: python -m pip install -e ".[$TEST_EXTRAS]"
       - name: Run tests
         if: matrix.python-version != '3.14'
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.14"
-      - run: python -m pip install -e '.[test,lint]'
+      - run: python -m pip install -e '.[test,lint,mqtt]'
       - run: python -m pip check
       - name: Ruff
         run: python -m ruff check .

@@ -8,7 +8,7 @@ Python 3.14 to match the lint and packaging jobs in CI:
 ```bash
 python3.14 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[test,lint]'
+python -m pip install -e '.[test,lint,mqtt]'
 ```
 
 ## Run the checks
@@ -44,7 +44,7 @@ The Python 3.14 CI job includes a branch coverage summary and uploads
 `coverage.xml`. It does not enforce a minimum. To reproduce it locally:
 
 ```bash
-python -m pip install -e '.[test,coverage]'
+python -m pip install -e '.[test,coverage,mqtt]'
 python -m coverage run -m pytest
 python -m coverage report
 ```

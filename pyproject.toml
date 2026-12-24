@@ -34,6 +34,7 @@ Issues = "https://github.com/RenierM26/pyfskelec/issues"
 "Home Assistant integration" = "https://github.com/RenierM26/fsk_armme"
 
 [project.optional-dependencies]
+mqtt = ["paho-mqtt>=2.1,<3"]
 test = ["pytest>=8", "packaging>=24.2"]
 coverage = ["coverage>=7.10"]
 lint = [

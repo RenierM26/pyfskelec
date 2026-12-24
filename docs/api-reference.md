@@ -92,6 +92,41 @@ wait or while the caller processes an update.
 These methods do not send alarm-control commands or connect to an MQTT
 broker. A short-lived change between HTTPS samples may not be observed.
 
+## MQTT status feeds
+
+Install `pyfskelec[mqtt]` and import from `pyfskelec.mqtt`. The base package
+does not depend on Paho MQTT.
+
+- `MqttBroker(host, *, port=8883, username=None, password=None, client_id="", tls_context=None)`
+  uses certificate and hostname verification. The default uses trusted
+  system CAs; a verifying `ssl.SSLContext` can configure a private CA or
+  a client certificate. Supply only credentials and a client ID provisioned
+  for this broker. An empty client ID asks the broker to assign one.
+- `watch_mqtt_panel(broker, topics, decode, *, device_id, partition=1, timeout=10, accept_retained=False, stop_event=None)`
+  connects using MQTT 3.1.1 and subscribes at QoS 1 to exact topic names
+  (no wildcards). It never publishes, discovers brokers, logs into ArmME,
+  requests initial state from a panel, or switches transports automatically.
+- `decode(topic, payload)` is supplied by the caller. It translates the
+  feed to a complete `PanelSnapshot` for the specified device and partition
+  or returns `None` for irrelevant or incomplete messages. Do not construct
+  a snapshot from a delta until its baseline is known. An invalid or
+  misrouted snapshot ends iteration with `ArmMERequestError`.
+
+A snapshot is emitted only after the broker acknowledges all requested
+topics. Unchanged states are suppressed. The timeout applies to the socket
+connect and, separately, to waiting for the first complete state. Rejected
+connections or subscriptions, a timeout, and disconnect before the initial
+state raise `ArmMERequestError`. A later disconnect emits one unavailable
+update and ends iteration. Handle retries or fall back to the HTTPS watcher
+in the caller. Consume promptly to service the connection; close the
+iterator (for example, with `contextlib.closing`) on early exit or signal it
+with a `threading.Event`.
+
+Retained messages are ignored by default. Only accept them if the
+deployment defines how to handle stale data. A broker connection or
+retained snapshot is not proof that a panel is online, and MQTT status
+updates are not a guaranteed alarm event history.
+
 ## Status models
 
 Use the snake-case attributes on the returned dataclasses. If you already
