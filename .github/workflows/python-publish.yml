@@ -21,22 +21,23 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
         with:
-          python-version: "3.x"
+          persist-credentials: false
+      - uses: ./.github/actions/build-package
 
-      - name: Build release distributions
-        run: |
-          # NOTE: put your own distribution build steps here.
-          python -m pip install build
-          python -m build
+      - name: Verify release tag against distribution metadata
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python scripts/check_release.py dist --tag="$RELEASE_TAG"
 
-      - name: Upload distributions
+      - name: Upload verified distributions
         uses: actions/upload-artifact@v6
         with:
           name: release-dists
-          path: dist/
+          if-no-files-found: error
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
 
   pypi-publish:
     runs-on: ubuntu-latest
