@@ -52,6 +52,10 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
 - If `snapshot.communicator is None`, mark only the affected entities
   unavailable. Keep the current partition, zone and SIM readings. Never
   convert missing data to a healthy or disarmed state.
+- Catch `PanelOpenRejectedError` before `CommandRejectedError` for a refused
+  Open during a snapshot or verified control. If the saved code was used,
+  suspend automatic attempts and ask the user to check the code and permissions.
+  A different one-off code or a refused action is not evidence against the saved code.
 - Map rejected credentials (`ArmMEAuthError`) to `ConfigEntryAuthFailed`.
   Catch `PanelSessionError` **before** `ArmMERequestError`: suspend panel
   access until the previous session is confirmed closed or expired. Do

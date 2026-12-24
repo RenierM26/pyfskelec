@@ -78,6 +78,7 @@ from .exceptions import (
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
+    PanelOpenRejectedError,
     PanelSessionError,
 )
 from .models import (
@@ -137,6 +138,7 @@ __all__ = [
     "Iterable",
     "Iterator",
     "OperationResult",
+    "PanelOpenRejectedError",
     "PanelSessionError",
     "PanelSnapshot",
     "PanelStateUpdate",

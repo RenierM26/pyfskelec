@@ -9,6 +9,7 @@ from .exceptions import (
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
+    PanelOpenRejectedError,
     PanelSessionError,
 )
 from .models import (
@@ -60,6 +61,7 @@ __all__ = [
     "DeviceRealtimeProperties",
     "DeviceSummary",
     "OperationResult",
+    "PanelOpenRejectedError",
     "PanelSessionError",
     "PanelSnapshot",
     "PanelStateUpdate",

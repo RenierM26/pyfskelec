@@ -25,6 +25,7 @@ from pyfskelec import (
     CommandRejectedError,
     CommandUnconfirmedError,
     DeviceSummary,
+    PanelOpenRejectedError,
     PanelSessionError,
     PartitionAccess,
     PartitionStatus,
@@ -579,6 +580,36 @@ async def test_open_ack_precedes_metadata_parsing(
         assert panel.calls == ["Open", "Close"]
         await panel.invoke("read_snapshot")
         assert panel.calls[2:] == ["Open", _READ, "ZoneStatus", "ComStatus", "Close"]
+
+
+@_BOTH
+@_run
+async def test_open_rejection_is_distinct_from_write_refusal(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """A credential prompt must not be triggered by refusal of the action itself."""
+    async with _server(monkeypatch, transport) as panel:
+        for method, kwargs, calls in (
+            ("read_snapshot", {}, ["Open"]),
+            ("set_partition_mode", {"mode": "away"}, [_CAPS, "Open"]),
+            ("set_zone_bypass_verified", {"zone": 1, "bypass": True}, [_CAPS, "Open"]),
+        ):
+            panel.calls.clear()
+            panel.replies["Open"] = [{"Succeeded": False, "Message": _CODE}]
+            with pytest.raises(CommandRejectedError) as rejected:
+                await panel.invoke(method, **kwargs)
+            assert panel.calls == calls
+            assert not panel.writes
+            assert _CODE not in "".join(traceback.format_exception(rejected.value))
+            assert isinstance(rejected.value, PanelOpenRejectedError)
+
+        panel.calls.clear()
+        panel.replies["AwayArm"] = [{"Succeeded": False, "Message": _CODE}]
+        with pytest.raises(CommandRejectedError) as refused:
+            await panel.invoke(mode="away")
+        assert not isinstance(refused.value, PanelOpenRejectedError)
+        assert panel.calls == [_CAPS, "Open", _READ, "AwayArm", "Close"]
+        assert len(panel.writes) == 1
 
 
 @_BOTH
