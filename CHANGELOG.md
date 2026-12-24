@@ -4,6 +4,15 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## 0.2.0
+
+<!-- Set the release date when 0.2.0 is published. -->
+
+**Upgrading from 0.1.4:** Callers should handle `ArmMERequestError` for
+malformed discovery and status data. Do not treat that error as an empty
+device list or a known alarm state. The Python 3.10 install minimum and
+runtime requirements are unchanged.
+
 ### Added
 
 - `get_device_realtime_properties()` reads typed communicator signal, firmware,
