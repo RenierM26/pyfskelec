@@ -113,6 +113,14 @@ def _parse_panel_status(
 ) -> list[_PanelResult] | ApiFailure:
     """Keep reported states distinct from a structured API failure."""
     if isinstance(data, list):
+        if endpoint == _PARTITION_STATUS:
+            for index, item in enumerate(data, 1):
+                if isinstance(item, dict):
+                    if item.get("Succeeded", True) is not True:
+                        raise ArmMERequestError("Partition status not confirmed")
+                    number = item.get("Partition", index)
+                    if type(number) is not int or number != index:
+                        raise ArmMERequestError("Inconsistent partition ordering")
         return [_parse_panel_object(item, parser, endpoint, panel_code) for item in data]
     return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
 

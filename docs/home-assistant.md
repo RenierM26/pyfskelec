@@ -61,8 +61,12 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
   and polling. Its lock prevents a poll from opening a session during a
   command. On unload, await cleanup before discarding the client. Never
   retry an uncertain command automatically or reuse a closed session ID.
-- Map `sleep_armed` and all `additional_stay_armed` profiles, not just away
-  and stay 1. Treat incomplete or conflicting modes as unknown, not disarmed.
+- Check `snapshot.partition_available` before using `snapshot.selected_partition`.
+  If the row is missing, mark only that partition unavailable. With cached
+  capabilities, use `snapshot.selected_partition.alarm_state_for(capability)`;
+  otherwise use `snapshot.alarm_state`. Map [alarm states](api-reference.md#alarm-state)
+  explicitly. Keep `UNKNOWN` unknown and surface `ARM_FAILED` separately,
+  never as disarmed. `active_stay_profiles` includes secondary stay modes.
   `exit_delay` is a boolean; it does not supply remaining seconds.
 
 See the [async API reference](api-reference.md#async-https-monitoring) for

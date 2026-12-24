@@ -19,6 +19,8 @@ class MqttPartitionStatus(PartitionStatus):
     """Partition flags plus the original PST status word."""
 
     status: int
+    # A status word explicitly carries Stay 1 even when the bit is clear.
+    stay_armed1_reported: bool = field(default=True, init=False, repr=False)
     # These bits are required on MQTT, even though HTTP can omit them.
     arm_failed: bool = field()
     battery_failure: bool = field()

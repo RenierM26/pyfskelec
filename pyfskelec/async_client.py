@@ -71,6 +71,7 @@ from .models import (
     PartitionStatus,
     TokenBundle,
     ZoneStatus,
+    _PartitionView,
 )
 
 try:
@@ -85,7 +86,7 @@ _T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
-class MonitoringSnapshot:
+class MonitoringSnapshot(_PartitionView):
     """Compare reported values, not session IDs or the time of each poll."""
 
     device_id: int = field(repr=False)

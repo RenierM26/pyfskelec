@@ -47,6 +47,14 @@ A rejected or malformed close acknowledgement raises `ArmMERequestError` if the
 block otherwise succeeded. If both the block and cleanup fail, the original
 error propagates and the SDK logs a warning without the close response body.
 
+Both HTTP clients record an open attempt **before** sending it. An explicit
+refusal does not need a close. A confirmed open does, even if an optional
+signal reading cannot be parsed. If the open or close is ambiguous, the
+client blocks further opens for that device with `PanelSessionError`.
+This guard is per client and does not block unrelated devices. Do not
+create a fresh client to bypass it; first confirm the previous session
+ended or expired. The async client waits for cleanup on cancellation.
+
 For manual lifecycle control, `start_session(device, panel_code)` returns the
 same tuple. Call `close_connection(device_id)` in a `finally` block after a
 confirmed open. A valid close response returns `OperationResult` with the
@@ -69,6 +77,16 @@ is a logging-oriented helper, not a data-returning loop. It uses
 `panel_session()` and does not reopen a connection after an unconfirmed close.
 
 ## Snapshots and watching
+
+Both HTTP snapshot types expose `selected_partition`, `partition_available`
+and `alarm_state`. The requested partition is one-based. An empty or short
+list can be a valid response without a row for that partition. In that case
+the three properties return `None`, `False` and `AlarmState.UNKNOWN`, respectively.
+The other partition rows and the separately read zone and communicator data
+are still usable. An explicitly failed partition row or a reported partition
+number that disagrees with the list position raises `ArmMERequestError`.
+`PanelStateUpdate.available` describes the poll, not the presence of a
+specific partition.
 
 - `read_snapshot(device, panel_code, *, partition=1)` returns a `PanelSnapshot`:
   `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
@@ -329,6 +347,42 @@ partition = PartitionStatus.from_json(
 assert partition.sleep_armed is True
 assert partition.additional_stay_armed[2] is False
 assert partition.additional_stay_armed.get(3) is None
+```
+
+### Alarm state
+
+Import `AlarmState` from `pyfskelec`. On HTTPS and ArmME MQTT partitions,
+`status.alarm_state` returns one of these string enum values:
+
+- `TRIGGERED` for an active alarm, including specific alarm flags. Alarms
+  take precedence over arming and mode flags.
+- `ARMING` during exit delay, or `ARM_FAILED` after an unsuccessful attempt.
+- `ARMED_AWAY`, `ARMED_STAY` or `ARMED_SLEEP` for one unambiguous mode.
+  `active_stay_profiles` is a frozen set of reported profile numbers.
+- `DISARMED` only with explicit off readings for the required modes.
+- `UNKNOWN` for conflicting modes, a failure that conflicts with an active
+  mode or exit delay, or insufficient evidence to confirm disarming.
+  For example, the MQTT bit shared by Stay 2 and Sleep is ambiguous. The
+  raw flags remain available.
+
+Use `status.alarm_state_for(capability)` when you have the device capabilities.
+This also checks for omitted advertised stay profiles and allows a missing
+sleep flag when sleep is not advertised. Without capabilities the SDK cannot
+infer unreported higher profiles; it requires at least explicit Stay 1 and
+Sleep flags to confirm disarming and checks for gaps in reported profiles.
+The legacy `stay_armed1` boolean still defaults to false. Use
+`stay_armed1_reported` to distinguish an omitted value from explicit false.
+That distinction affects equality so an unchanged-value filter will notice
+when a previously unknown state becomes known.
+
+```python
+from pyfskelec import AlarmState, PartitionStatus
+
+status = PartitionStatus.from_json(
+    {"AwayArmed": False, "Alarmed": False, "StayArmed1": False, "StayArmed2": True}
+)
+assert status.alarm_state is AlarmState.ARMED_STAY
+assert status.active_stay_profiles == {2}
 ```
 
 ### ZoneStatus

@@ -15,7 +15,14 @@ from ._protocol import (
     panel_status_path,
 )
 from .exceptions import ArmMERequestError, CommandRejectedError, CommandUnconfirmedError
-from .models import DeviceCapability, DeviceSummary, OperationResult, PartitionStatus, ZoneStatus
+from .models import (
+    AlarmState,
+    DeviceCapability,
+    DeviceSummary,
+    OperationResult,
+    PartitionStatus,
+    ZoneStatus,
+)
 
 PartitionMode = Literal["away", "stay", "sleep", "disarm"]
 _ACTIONS = {"away": _AWAY_ARM, "stay": _STAY_ARM, "sleep": _SLEEP_ARM, "disarm": _DISARM}
@@ -100,10 +107,11 @@ class PartitionCommand:
             pass
         else:
             self._validate_modes(row, status, cap)
-            if self._matches(status):
+            state = status.alarm_state_for(cap)
+            if self._matches(status, state):
                 return status
-            if before_write and self.mode != "disarm":
-                self._check_ready(status)
+            if before_write:
+                self._check_ready(status, state)
             return None
         raise ArmMERequestError("Invalid partition status")
 
@@ -120,34 +128,30 @@ class PartitionCommand:
         if (cap.sleep_arm or "SleepArmed" in row) and status.sleep_armed is None:
             raise ArmMERequestError("Missing sleep mode status")
 
-    @staticmethod
-    def _check_ready(status: PartitionStatus) -> None:
-        if (
+    def _check_ready(self, status: PartitionStatus, state: AlarmState) -> None:
+        if self.mode == "disarm":
+            if state in (AlarmState.UNKNOWN, AlarmState.ARM_FAILED):
+                raise CommandRejectedError("Cannot confirm the current armed mode")
+        elif (
             status.exit_delay
-            or status.alarmed
+            or state == AlarmState.TRIGGERED
             or status.reset_required
             or status.away_armed
-            or status.stay_armed1
             or status.sleep_armed
-            or any(status.additional_stay_armed.values())
+            or status.active_stay_profiles
         ):
             raise CommandRejectedError("Partition is not ready for an arm command")
 
-    def _matches(self, status: PartitionStatus) -> bool:
-        if status.exit_delay or status.alarmed:
-            return False
-        stays = {i for i, armed in status.additional_stay_armed.items() if armed}
-        if status.stay_armed1:
-            stays.add(1)
+    def _matches(self, status: PartitionStatus, state: AlarmState) -> bool:
         if self.mode == "disarm":
-            return not (status.away_armed or status.sleep_armed or stays)
-        if status.arm_failed or status.reset_required:
+            return state == AlarmState.DISARMED
+        if status.reset_required:
             return False
-        return (
-            status.away_armed == (self.mode == "away")
-            and (status.sleep_armed is True) == (self.mode == "sleep")
-            and stays == ({self.stay_id} if self.mode == "stay" else set())
-        )
+        if self.mode == "stay":
+            return state == AlarmState.ARMED_STAY and self.stay_id in status.active_stay_profiles
+        if self.mode == "away":
+            return state == AlarmState.ARMED_AWAY
+        return state == AlarmState.ARMED_SLEEP
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ import pytest
 import requests
 
 from pyfskelec import (
+    AlarmState,
     ArmMEAuthError,
     ArmMEClient,
     ArmMERequestError,
@@ -520,3 +521,78 @@ async def test_refused_session_does_not_require_cleanup_or_block_next_poll(
             await panel.invoke("read_snapshot")
         await panel.invoke("read_snapshot")
         assert panel.calls == ["Open", "Open", "Open", _READ, "ZoneStatus", "ComStatus", "Close"]
+
+
+@_BOTH
+@_run
+async def test_partial_snapshot_and_recovery(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_READ] = [[], [_AWAY], [_AWAY, {**_OFF, "StayArmed2": True}]]
+        for _ in range(2):
+            partial = await panel.invoke("read_snapshot")
+            assert not partial.partition_available
+            assert partial.selected_partition is None
+            assert partial.alarm_state is AlarmState.UNKNOWN
+            assert len(partial.zones) == 2
+        complete = await panel.invoke("read_snapshot")
+        assert complete.partition_available
+        assert complete.selected_partition is complete.partitions[1]
+        assert complete.alarm_state is AlarmState.ARMED_STAY
+        assert complete.selected_partition.active_stay_profiles == {2}
+        assert panel.calls == ["Open", _READ, "ZoneStatus", "ComStatus", "Close"] * 3
+
+
+@_BOTH
+@_run
+async def test_mismatched_partition_number_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_READ] = [[{**_AWAY, "Partition": 2}, {**_OFF, "Partition": 1}]]
+        with pytest.raises(ArmMERequestError, match="partition ordering"):
+            await panel.invoke("read_snapshot")
+        assert panel.calls == ["Open", _READ, "Close"]
+
+
+@_BOTH
+@_run
+async def test_conflicting_or_failed_preflight_does_not_send_disarm(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        for flags in ({"AwayArmed": True, "StayArmed2": True}, {"ArmFail": True}):
+            panel.replies[_READ] = [[_OFF, {**_OFF, **flags}]]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(mode="disarm")
+        assert not panel.writes
+        assert panel.calls.count("Close") == 2
+
+
+@_BOTH
+@_run
+async def test_alarm_still_active_after_disarm_is_not_success(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_READ] = [
+            [_OFF, _AWAY],
+            *([_OFF, {**_OFF, "PanicAlarmed": True}] for _ in range(3)),
+        ]
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke(mode="disarm")
+        assert panel.calls.count("Disarm") == 1
+        assert panel.calls[-1] == "Close"
+
+
+@_BOTH
+@_run
+async def test_failed_partition_row_cannot_be_disarmed(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_READ] = [[_AWAY, {**_OFF, "Succeeded": False}]]
+        with pytest.raises(ArmMERequestError, match="Partition status not confirmed"):
+            await panel.invoke("read_snapshot")
+        assert panel.calls == ["Open", _READ, "Close"]
