@@ -4,6 +4,16 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## 0.2.0
+
+<!-- Set the release date when 0.2.0 is published. -->
+
+**Upgrading from 0.1.4:** `0.2.0` requires Python 3.13 or newer. If you
+cannot upgrade from Python 3.10–3.12, stay on `0.1.4`. Runtime dependencies
+are unchanged. Callers should handle `ArmMERequestError` for malformed
+discovery and status data rather than treating that error as an empty
+device list or a known alarm state.
+
 ### Added
 
 - `get_device_realtime_properties()` reads typed communicator signal, firmware,
@@ -13,7 +23,7 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 - Partition and zone results expose more optional status fields without
   treating missing values as false.
 - Added getting-started, API, and Home Assistant guides. CI tests Python
-  3.13, 3.14, and 3.15; the install minimum remains Python 3.10.
+  3.13, 3.14, and 3.15.
 
 ### Changed
 
