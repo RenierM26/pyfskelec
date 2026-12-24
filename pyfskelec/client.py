@@ -13,9 +13,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 import json
 import logging
 import re
+from threading import TIMEOUT_MAX, Event
 import time
 from typing import Any, TypeVar
 from urllib.parse import quote, quote_plus, urlsplit
@@ -47,6 +49,8 @@ from .models import (
     DeviceRealtimeProperties,
     DeviceSummary,
     OperationResult,
+    PanelSnapshot,
+    PanelStateUpdate,
     PartitionStatus,
     PingResult,
     TokenBundle,
@@ -77,6 +81,10 @@ _PANEL_PRIVATE_ENDPOINTS = (
     _STAY_ARM,
 )
 _PanelResult = TypeVar("_PanelResult")
+
+
+class _SnapshotReadError(ArmMERequestError):
+    """A snapshot read failed, but its session was confirmed closed."""
 
 
 def _panel_endpoint(path: str) -> str | None:
@@ -959,6 +967,78 @@ class ArmMEClient:
                 logger.warning(
                     "Could not confirm closing connection for device %s", device.device_id
                 )
+
+    def read_snapshot(
+        self, device: DeviceSummary, panel_code: str, *, partition: int = 1
+    ) -> PanelSnapshot:
+        """Read all partitions, the selected partition's zones, and the communicator."""
+        if type(partition) is not int or partition < 1:
+            raise ValueError("partition must be a positive integer")
+
+        result: PanelSnapshot | ArmMERequestError
+        with self.panel_session(device, panel_code) as (sid, _):
+            try:
+                result = self._read_snapshot(device, panel_code, partition, sid)
+            except ArmMERequestError as error:
+                # Observe the close result before marking a failed read as retryable.
+                result = error
+        if isinstance(result, ArmMERequestError):
+            raise _SnapshotReadError(str(result)) from result
+        return result
+
+    def _read_snapshot(
+        self, device: DeviceSummary, panel_code: str, partition: int, session_id: str
+    ) -> PanelSnapshot:
+        request_args = (device.device_type_id, device.device_id, panel_code)
+        partitions = self.partition_status_all(*request_args, session_id=session_id)
+        if isinstance(partitions, ApiFailure):
+            raise ArmMERequestError("Panel snapshot partition status is unavailable")
+        zones = self.zone_status(*request_args, partition=partition, session_id=session_id)
+        if isinstance(zones, ApiFailure):
+            raise ArmMERequestError("Panel snapshot zone status is unavailable")
+        communicator = self.get_com_status(*request_args, session_id=session_id)
+        return PanelSnapshot(
+            device.device_id, partition, tuple(partitions), tuple(zones), communicator
+        )
+
+    def watch_panel(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        partition: int = 1,
+        interval: float = 60.0,
+        max_backoff: float = 300.0,
+        stop_event: Event | None = None,
+    ) -> Iterator[PanelStateUpdate]:
+        """Poll over HTTPS, yielding only status changes or availability transitions."""
+        if not 0 < interval <= max_backoff <= TIMEOUT_MAX:
+            raise ValueError(f"Require 0 < interval <= max_backoff <= {TIMEOUT_MAX} seconds")
+
+        stop = stop_event if stop_event is not None else Event()
+        delay = interval
+        reported = False
+        last_snapshot: PanelSnapshot | None = None
+        while not stop.is_set():
+            snapshot: PanelSnapshot | None
+            try:
+                snapshot = self.read_snapshot(device, panel_code, partition=partition)
+            except _SnapshotReadError:
+                snapshot = None
+                wait = delay
+                delay = min(delay * 2, max_backoff)
+            else:
+                delay = wait = interval
+
+            if stop.is_set():
+                return
+            if not reported or snapshot != last_snapshot:
+                # The public status models contain mutable arrays and dictionaries.
+                last_snapshot = deepcopy(snapshot)
+                reported = True
+                yield PanelStateUpdate(snapshot)
+            if stop.wait(wait):
+                return
 
     @staticmethod
     def map_zone_status_to_names(

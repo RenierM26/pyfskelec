@@ -731,6 +731,29 @@ class ComStatus:
 
 
 @dataclass(frozen=True)
+class PanelSnapshot:
+    """Partition, zone, and communicator state read during one panel session."""
+
+    device_id: int
+    partition: int
+    partitions: tuple[PartitionStatus, ...]
+    zones: tuple[ZoneStatus, ...]
+    communicator: ComStatus
+
+
+@dataclass(frozen=True)
+class PanelStateUpdate:
+    """A changed panel snapshot, or an explicit unavailable state."""
+
+    snapshot: PanelSnapshot | None
+
+    @property
+    def available(self) -> bool:
+        """Return whether the update contains a successful snapshot."""
+        return self.snapshot is not None
+
+
+@dataclass(frozen=True)
 class AppVersionInfo:
     """Application version metadata."""
 

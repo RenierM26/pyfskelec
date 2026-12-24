@@ -64,6 +64,34 @@ to `Zone 1`, `Zone 2`, and so on. `poll_loop(device, panel_code, partition=1)`
 is a logging-oriented helper, not a data-returning loop. It uses
 `panel_session()` and does not reopen a connection after an unconfirmed close.
 
+## Snapshots and watching
+
+- `read_snapshot(device, panel_code, *, partition=1)` returns a `PanelSnapshot`:
+  `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
+  ordered tuple of `zones` for that partition, and `communicator` status. The
+  reads share one session and run sequentially, not atomically. A result is
+  returned only after a confirmed close. A failed read or unconfirmed close
+  does not return a partial snapshot.
+- `watch_panel(device, panel_code, *, partition=1, interval=60, max_backoff=300, stop_event=None)`
+  synchronously yields `PanelStateUpdate` values. On a good sample,
+  `update.available` is true and `update.snapshot` holds the snapshot. On
+  a status read failure with confirmed cleanup, the first failure emits
+  `available=False` with `snapshot=None`. Repeated failures are suppressed;
+  the wait doubles after each failure up to `max_backoff` seconds. Recovery
+  emits a snapshot even when its values match those from before the failure.
+  Successful unchanged samples are suppressed.
+
+Use positive delays with `interval <= max_backoff`. Pass a
+`threading.Event` as `stop_event` to wake a waiting watcher and stop it after
+any current HTTP work finishes. Authentication errors or an unconfirmed
+session open or close propagate and end iteration. If both a status read
+and the close fail, the close error stops the watcher rather than allowing a
+retry on a possibly open panel session. No panel session is held during the
+wait or while the caller processes an update.
+
+These methods do not send alarm-control commands or connect to an MQTT
+broker. A short-lived change between HTTPS samples may not be observed.
+
 ## Status models
 
 Use the snake-case attributes on the returned dataclasses. If you already

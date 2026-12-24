@@ -4,6 +4,14 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+### Added
+
+- `read_snapshot()` returns typed partition, zone, and communicator state
+  after one managed HTTPS panel session.
+- `watch_panel()` polls for state and availability changes and backs off on
+  failed reads after confirmed session cleanup. It does not use vendor MQTT
+  or provide an alarm event history.
+
 ## 0.2.0
 
 <!-- Set the release date when 0.2.0 is published. -->
