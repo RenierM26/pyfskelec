@@ -2,9 +2,10 @@
 
 [Project home](../README.md) · [Getting started](getting-started.md) · [Home Assistant](home-assistant.md)
 
-Import the client, data models, and exceptions from `pyfskelec`. Methods are
-synchronous and use a `requests.Session`. Pass a session to
-`ArmMEClient(session=session)` and close it when finished.
+Import `ArmMEClient`, data models and exceptions from `pyfskelec`. This
+client is synchronous and uses a `requests.Session`. Pass a session to
+`ArmMEClient(session=session)` and close it when finished. For event loops,
+see [async HTTPS monitoring](#async-https-monitoring).
 
 ## Authentication and discovery
 
@@ -91,6 +92,45 @@ wait or while the caller processes an update.
 
 These methods do not send alarm-control commands or connect to an MQTT
 broker. A short-lived change between HTTPS samples may not be observed.
+
+## Async HTTPS monitoring
+
+Install `pyfskelec[async]` and import `AsyncArmMEClient`, `MonitoringSnapshot`
+and `PanelSessionError` from `pyfskelec.async_client`. The base install does
+not require aiohttp. See [coordinator polling](home-assistant.md#coordinator-polling)
+for a Home Assistant example.
+
+`AsyncArmMEClient(session, *, timeout=20, communicator_interval=0)` borrows
+an `aiohttp.ClientSession` without changing its default headers or closing
+it. Use one client per account on one event loop. The timeout applies to
+each request, not the whole poll. There is no background task or timer.
+
+- Await `login_password(username, password)`, then `list_devices()` or
+  `get_device_by_id(device_id)`. The async client also supports
+  `get_device_properties(device_id)`, `get_device_realtime_properties(device_id)`
+  and `refresh()`. Authentication and panel transactions are serialized.
+  When possible, expiring credentials are refreshed before a transaction.
+  A GET rejected with HTTP 401 can be retried once after refresh. The
+  client never replays a panel open or close.
+- Await `read_snapshot(device, panel_code, *, partition=1)` with a string
+  of ASCII digits, keeping leading zeros. Each poll opens a panel session,
+  reads all partitions and the selected partition's zones, optionally reads
+  communicator status, then confirms the close. The returned
+  `MonitoringSnapshot` contains `device_id`, `partition`, `partitions`,
+  `zones`, `signal_sim1` and `signal_sim2` from the open response,
+  `communicator`, and `communicator_cached`. Equality ignores the cache flag.
+- A positive `communicator_interval` reuses successful communicator readings
+  per device for that many seconds. Zero fetches them on every poll.
+  A failed or malformed communicator read returns `communicator=None` and
+  drops expired data. The next poll tries again. Authentication failures,
+  failed partition or zone reads and unconfirmed cleanup fail the poll.
+- Cancellation waits for in-flight open and close requests. A confirmed open
+  receives one close attempt, even on cancellation or a parsing error.
+  If an open or close is uncertain, `PanelSessionError` (a subclass of
+  `ArmMERequestError`) blocks further opens for that device on this client.
+  Cancellation still propagates; a later read reports any remaining guard.
+  Only replace the client after confirming the session has ended. The
+  guard is local to the client, not shared across processes or restarts.
 
 ## MQTT status feeds
 

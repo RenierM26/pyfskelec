@@ -6,6 +6,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Added
 
+- The optional `async` extra adds `AsyncArmMEClient` for coordinator-driven
+  HTTPS polling with a borrowed aiohttp session. Snapshots include SIM
+  signals and optional, separately timed communicator data. Unconfirmed
+  panel sessions block further opens for that device on the client.
 - `read_snapshot()` returns typed partition, zone, and communicator state
   after one managed HTTPS panel session.
 - `watch_panel()` polls for state and availability changes and backs off on

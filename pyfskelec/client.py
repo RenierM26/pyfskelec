@@ -146,7 +146,7 @@ def _parse_panel_object(
     if isinstance(data, dict):
         try:
             return parser(_redact_panel_diagnostics(data, panel_code))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     raise ArmMERequestError(f"Unexpected {endpoint} payload")
 
@@ -158,6 +158,40 @@ def _parse_panel_status(
     if isinstance(data, list):
         return [_parse_panel_object(item, parser, endpoint, panel_code) for item in data]
     return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
+
+
+def _parse_token_data(status: int, data: object) -> TokenBundle:
+    """Validate an OAuth response without exposing the response body."""
+    if status != 200:
+        if isinstance(data, dict) and data.get("error") == "invalid_grant":
+            raise ArmMEAuthError(f"POST /Token -> {status} (invalid_grant)")
+        # Do not include OAuth response bodies or untrusted error descriptions.
+        raise ArmMERequestError(f"POST /Token -> {status}")
+
+    if isinstance(data, dict):
+        try:
+            return TokenBundle.from_json(data)
+        except ValueError:
+            pass
+    raise ArmMERequestError("POST /Token returned an invalid token response")
+
+
+def _parse_devices(data: object) -> list[DeviceSummary]:
+    """Require a complete discovery list in both HTTP transports."""
+    if not isinstance(data, list):
+        raise ArmMERequestError("Unexpected device list payload: expected a JSON array")
+
+    devices = []
+    for row, item in enumerate(data, start=1):
+        if isinstance(item, dict):
+            try:
+                devices.append(DeviceSummary.from_json(item))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                continue
+        raise ArmMERequestError(f"Unexpected device list payload: invalid device at row {row}")
+    return devices
 
 
 def new_session_id() -> str:
@@ -259,18 +293,7 @@ class ArmMEClient:
         except ValueError:
             data = None
 
-        if status != 200:
-            if isinstance(data, dict) and data.get("error") == "invalid_grant":
-                raise ArmMEAuthError(f"POST /Token -> {status} (invalid_grant)")
-            # Do not include OAuth response bodies or untrusted error descriptions.
-            raise ArmMERequestError(f"POST /Token -> {status}")
-
-        if isinstance(data, dict):
-            try:
-                return TokenBundle.from_json(data)
-            except ValueError:
-                pass
-        raise ArmMERequestError("POST /Token returned an invalid token response")
+        return _parse_token_data(status, data)
 
     def _install_token(self, bundle: TokenBundle) -> None:
         try:
@@ -408,20 +431,7 @@ class ArmMEClient:
             data = self.get_json(f"/api/mydevices/list/{self.client_id}")
         except requests.exceptions.JSONDecodeError:
             data = None
-        if not isinstance(data, list):
-            raise ArmMERequestError("Unexpected device list payload: expected a JSON array")
-
-        devices = []
-        for row, item in enumerate(data, start=1):
-            if isinstance(item, dict):
-                try:
-                    devices.append(DeviceSummary.from_json(item))
-                except (TypeError, ValueError, OverflowError):
-                    pass
-                else:
-                    continue
-            raise ArmMERequestError(f"Unexpected device list payload: invalid device at row {row}")
-        return devices
+        return _parse_devices(data)
 
     def _find_device(self, predicate: Any) -> DeviceSummary | None:
         for device in self.list_devices():

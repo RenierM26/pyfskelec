@@ -1,0 +1,472 @@
+"""Exercise the coordinator API against a loopback server, never the cloud."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from functools import wraps
+import json
+import traceback
+from typing import Any, ParamSpec
+from uuid import UUID
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+import pytest
+
+from pyfskelec import ArmMEAuthError, ArmMERequestError, DeviceSummary, async_client
+from pyfskelec.async_client import AsyncArmMEClient, PanelSessionError
+from pyfskelec.const import DEFAULT_APP_VERSION, DEFAULT_CLIENT_ID
+
+_P = ParamSpec("_P")
+_CODE = "001234"
+_PASSWORD = "fixture-password"
+_DEVICE_ROW = {"DeviceId": 42, "DeviceTypeId": 7, "Enabled": True, "IsRest": True}
+_DEVICE = DeviceSummary.from_json(_DEVICE_ROW)
+_POLL = ["Open", "PartitionStatusAll", "ZoneStatus", "ComStatus", "Close"]
+_DEFAULTS: dict[str, object] = {
+    "Token": {"access_token": "fixture-token", "refresh_token": "fixture-refresh"},
+    "list": [_DEVICE_ROW],
+    "GetDeviceProperties": {"DeviceId": 42, "DeviceConfig": '{"ZoneNames":{"1":"Gate"}}'},
+    "GetDeviceRealtimeProperties": {"SS1": -65, "SerialReady": False},
+    "Open": {"Succeeded": True, "SS1": -61, "SS2": 0},
+    "PartitionStatusAll": [{"AwayArmed": False, "Alarmed": True}],
+    "ZoneStatus": [{"IsActive": True, "Bypassed": False}],
+    "ComStatus": {"Inputs": [True], "Outputs": [False], "SystemVoltage": 12.7},
+    "Close": {"Succeeded": True},
+}
+
+
+def _run(test: Callable[_P, Coroutine[Any, Any, None]]) -> Callable[_P, None]:
+    @wraps(test)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        asyncio.run(test(*args, **kwargs))
+
+    return run
+
+
+class _Cloud:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.paths: list[str] = []
+        self.auth: list[str | None] = []
+        self.posts: list[dict[str, object]] = []
+        self.grants: list[tuple[str, str]] = []
+        self.replies: dict[str, list[object]] = {}
+        self.pause_at: str | None = None
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.now = 0
+
+    async def respond(self, request: web.Request) -> web.Response:
+        path = request.path
+        name = "Token" if path == "/Token" else path.split("/")[3]
+        self.calls.append(name)
+        self.paths.append(path)
+        self.auth.append(request.headers.get("Authorization"))
+        if name == "Token":
+            form = await request.post()
+            assert request.method == "POST" and form["client_id"] == DEFAULT_CLIENT_ID
+            assert form["client_secret"]
+            self.grants.append((str(form["grant_type"]), str(form.get("refresh_token", ""))))
+        elif name in ("Open", "Close"):
+            assert request.method == "POST"
+            self.posts.append(await request.json())
+        else:
+            assert request.method == "GET"
+        if name == self.pause_at:
+            self.started.set()
+            await self.resume.wait()
+        queue = self.replies.get(name)
+        reply = queue.pop(0) if queue else _DEFAULTS[name]
+        if isinstance(reply, web.Response):
+            return reply
+        return web.json_response(reply)
+
+
+@asynccontextmanager
+async def _server(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    interval: float = 0,
+    timeout: float = 3,
+    login: bool = True,
+) -> AsyncIterator[tuple[_Cloud, AsyncArmMEClient]]:
+    cloud = _Cloud()
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", cloud.respond)
+    async with (
+        TestServer(app) as server,
+        aiohttp.ClientSession(headers={"User-Agent": "shared"}, raise_for_status=True) as session,
+    ):
+        monkeypatch.setattr(async_client, "DEFAULT_BASE_URL", str(server.make_url("/")).rstrip("/"))
+        monkeypatch.setattr(async_client, "DEFAULT_CLIENT_SECRET", "fixture-client-secret")
+        monkeypatch.setattr(async_client, "monotonic", lambda: cloud.now)
+        client = AsyncArmMEClient(session, timeout=timeout, communicator_interval=interval)
+        try:
+            if login:
+                await client.login_password("fixture-user", "fixture-password")
+            yield cloud, client
+        finally:
+            cloud.resume.set()
+        assert not session.closed
+        assert dict(session.headers) == {"User-Agent": "shared"}
+
+
+@_run
+async def test_discovery_and_wire_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        assert await client.get_device_by_id(42) == _DEVICE
+        assert await client.get_device_by_id(99) is None
+        assert (await client.get_device_properties(42)).names.zone_names == {"1": "Gate"}
+        assert (await client.get_device_realtime_properties(42)).serial_ready is False
+        result = await client.read_snapshot(_DEVICE, _CODE, partition=2)
+        assert (result.device_id, result.partition) == (42, 2)
+        assert (result.signal_sim1, result.signal_sim2) == (-61, 0)
+        assert result.partitions[0].alarmed and result.zones[0].is_active
+        assert result.communicator and result.communicator.inputs == [True]
+        assert not result.communicator_cached
+        assert _CODE not in repr(result)
+        assert cloud.grants == [("password", "")]
+        assert cloud.auth == [None] + ["Bearer fixture-token"] * 9
+        sid = cloud.paths[-4].split("/")[-1]
+        assert UUID(sid).version == 1
+        suffix = f"{DEFAULT_CLIENT_ID}/0/{sid}"
+        assert cloud.paths == [
+            "/Token",
+            f"/api/mydevices/list/{DEFAULT_CLIENT_ID}",
+            f"/api/mydevices/list/{DEFAULT_CLIENT_ID}",
+            f"/api/AlarmPanelConfig/GetDeviceProperties/{DEFAULT_CLIENT_ID}/42",
+            "/api/AlarmPanelConfig/GetDeviceRealtimeProperties/42",
+            "/api/DeviceConnection/Open",
+            f"/api/AlarmSystem/PartitionStatusAll/7/42/{_CODE}/{suffix}",
+            f"/api/AlarmSystem/ZoneStatus/7/42/{_CODE}/2/{suffix}",
+            f"/api/AlarmSystem/ComStatus/7/42/{suffix}",
+            "/api/DeviceConnection/Close",
+        ]
+        assert cloud.posts == [
+            {
+                "deviceId": 42,
+                "deviceTypeId": 7,
+                "PanelCode": _CODE,
+                "MobileClientId": DEFAULT_CLIENT_ID,
+                "data": json.dumps({"appVersion": DEFAULT_APP_VERSION}),
+            },
+            {"deviceId": 42, "MobileClientId": DEFAULT_CLIENT_ID},
+        ]
+
+
+@pytest.mark.parametrize(("interval", "count"), [(0, 50), (300, 41)])
+@_run
+async def test_coordinator_poll_budget(
+    monkeypatch: pytest.MonkeyPatch, interval: int, count: int
+) -> None:
+    async with _server(monkeypatch, interval=interval) as (cloud, client):
+        samples = []
+        for tick in range(10):
+            cloud.now = tick * 30
+            sample = await client.read_snapshot(_DEVICE, _CODE)
+            assert sample.communicator_cached is bool(tick and interval)
+            samples.append(sample)
+        assert len(cloud.calls[1:]) == count
+        assert all(sample == samples[0] for sample in samples)
+        for name in ("Open", "PartitionStatusAll", "ZoneStatus", "Close"):
+            assert cloud.calls.count(name) == 10
+        assert len({p.split("/")[-1] for p in cloud.paths if "/ZoneStatus/" in p}) == 10
+        cloud.now = 300
+        cloud.replies["ZoneStatus"] = [[{"IsActive": False, "Bypassed": False}]]
+        changed = await client.read_snapshot(_DEVICE, _CODE)
+        assert changed != samples[0] and not changed.communicator_cached
+        assert cloud.calls[-5:] == _POLL
+
+
+@_run
+async def test_cache_isolated_by_device_and_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch, interval=300) as (cloud, client):
+        first = await client.read_snapshot(_DEVICE, _CODE)
+        assert first.communicator
+        first.communicator.inputs.clear()
+        assert not (
+            await client.read_snapshot(replace(_DEVICE, device_id=43), _CODE)
+        ).communicator_cached
+        again = await client.read_snapshot(_DEVICE, _CODE)
+        assert (
+            again.communicator_cached and again.communicator and again.communicator.inputs == [True]
+        )
+        again.communicator.inputs.clear()
+        fresh = await client.read_snapshot(_DEVICE, _CODE)
+        assert fresh.communicator and fresh.communicator.inputs == [True]
+        await client.login_password("second-user", "fixture-password")
+        assert not (await client.read_snapshot(_DEVICE, _CODE)).communicator_cached
+        assert cloud.calls.count("ComStatus") == 3
+
+
+@pytest.mark.parametrize(
+    "bad", [503, {}, {"Succeeded": False}, {"Inputs": [1]}, {"Succeeded": "false", "AcFail": False}]
+)
+@_run
+async def test_optional_telemetry_degrades_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    async with _server(monkeypatch, interval=300) as (cloud, client):
+        first = await client.read_snapshot(_DEVICE, _CODE)
+        cloud.now = 300
+        cloud.replies["ComStatus"] = [web.Response(status=503) if bad == 503 else bad]
+        partial = await client.read_snapshot(_DEVICE, _CODE)
+        assert partial.communicator is None and not partial.communicator_cached
+        assert partial.partitions == first.partitions and partial.zones == first.zones
+        assert partial != first and cloud.calls[-1] == "Close"
+        assert await client.read_snapshot(_DEVICE, _CODE) == first
+        assert cloud.calls.count("ComStatus") == 3
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("Open", {"Succeeded": True, "SS1": "invalid"}),
+        ("Open", {"Succeeded": True, "SS2": "nan"}),
+        ("PartitionStatusAll", {"Succeeded": False, "Message": _CODE}),
+        ("PartitionStatusAll", [{"AwayArmed": 4, "Alarmed": True}]),
+        ("ZoneStatus", {"Succeeded": False}),
+        ("ZoneStatus", [{"IsActive": "false", "Bypassed": True}]),
+        ("ZoneStatus", 302),
+    ],
+)
+@_run
+async def test_read_failure_closes_before_next_poll(
+    monkeypatch: pytest.MonkeyPatch, name: str, bad: object
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        if bad == 302:
+            bad = web.Response(status=302, headers={"Location": "/api/AlarmSystem/ComStatus"})
+        cloud.replies[name] = [bad]
+        with pytest.raises(ArmMERequestError) as error:
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert _CODE not in "".join(traceback.format_exception(error.value))
+        assert cloud.calls == ["Token", *_POLL[: _POLL.index(name) + 1], "Close"]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls[-5:] == _POLL
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("Open", {}),
+        ("Open", 500),
+        ("Open", "broken"),
+        ("Close", {"Succeeded": False}),
+        ("Close", {"Succeeded": 1}),
+        ("Close", 401),
+        ("Close", "broken"),
+    ],
+)
+@_run
+async def test_ambiguous_session_blocks_only_that_device(
+    monkeypatch: pytest.MonkeyPatch, name: str, bad: object
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        if bad == "broken":
+            bad = web.Response(text=f"failure {_CODE}")
+        elif isinstance(bad, int):
+            bad = web.Response(status=bad)
+        cloud.replies[name] = [bad]
+        with pytest.raises(PanelSessionError) as error:
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert _CODE not in "".join(traceback.format_exception(error.value))
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", *_POLL[: _POLL.index(name) + 1]]
+        await client.read_snapshot(replace(_DEVICE, device_id=43), _CODE)
+        assert cloud.calls[-5:] == _POLL
+
+
+@pytest.mark.parametrize("name", ["Open", "Close"])
+@_run
+async def test_timeout_blocks_reopen(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    async with _server(monkeypatch, timeout=0.25) as (cloud, client):
+        cloud.pause_at = name
+        with pytest.raises(PanelSessionError):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.started.is_set()
+        cloud.resume.set()
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls.count("Open") == 1
+
+
+@pytest.mark.parametrize("name", ["Open", "ZoneStatus", "Close"])
+@_run
+async def test_cancellation_serializes_cleanup(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.pause_at = name
+        first = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
+        await cloud.started.wait()
+        first.cancel()
+        second = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert cloud.calls.count("Open") == 1
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await second
+        assert cloud.calls[1:-5] == (
+            _POLL if name == "Close" else [*_POLL[: _POLL.index(name) + 1], "Close"]
+        )
+        assert cloud.calls[-5:] == _POLL
+
+
+@_run
+async def test_cancel_with_failed_cleanup_preserves_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.pause_at = "Open"
+        cloud.replies["Close"] = [{"Succeeded": False}]
+        task = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
+        await cloud.started.wait()
+        task.cancel()
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Open", "Close"]
+
+
+@_run
+async def test_refresh_early_and_retry_only_a_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.now = 3570
+        cloud.replies["Token"] = [{"access_token": "second"}, {"access_token": "third"}]
+        cloud.replies["ZoneStatus"] = [web.Response(status=401)]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == [
+            "Token",
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "Token",
+            "ZoneStatus",
+            "ComStatus",
+            "Close",
+        ]
+        assert cloud.grants == [("password", ""), *(("refresh_token", "fixture-refresh"),) * 2]
+        assert cloud.auth == [None, None, *(["Bearer second"] * 3), None, *(["Bearer third"] * 3)]
+        assert (await client.refresh()).access_token == "fixture-token"
+
+
+@_run
+async def test_rejections_do_not_replay_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["Open"] = [web.Response(status=401), {"Succeeded": False}]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE)
+        with pytest.raises(ArmMERequestError, match="rejected"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Open", "Open"]
+
+
+@_run
+async def test_auth_error_not_treated_as_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ComStatus"] = [web.Response(status=401), web.Response(status=401)]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", *_POLL[:-1], "Token", "ComStatus", "Close"]
+
+
+@_run
+async def test_refresh_failure_is_not_a_telemetry_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ComStatus"] = [web.Response(status=401)]
+        cloud.replies["Token"] = [web.Response(status=503)]
+        with pytest.raises(ArmMERequestError, match="Token"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", *_POLL[:-1], "Token", "Close"]
+
+
+@_run
+async def test_cleanup_error_takes_precedence_over_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["Open"] = [{"Succeeded": 1}]
+        cloud.replies["PartitionStatusAll"] = [web.Response(status=503)]
+        cloud.replies["Close"] = [{"Succeeded": False}]
+        with pytest.raises(PanelSessionError):
+            await client.read_snapshot(_DEVICE, _CODE)
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Open", "PartitionStatusAll", "Close"]
+
+
+@_run
+async def test_invalid_json_does_not_retain_private_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ZoneStatus"] = [web.Response(text=f"private {_CODE}")]
+        with pytest.raises(ArmMERequestError) as error:
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert error.value.__context__ is None
+        assert _CODE not in "".join(traceback.format_exception(error.value))
+        assert cloud.calls[-1] == "Close"
+
+
+@_run
+async def test_failed_metadata_is_not_an_empty_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["GetDeviceProperties"] = [{"Succeeded": False}]
+        with pytest.raises(ArmMERequestError):
+            await client.get_device_properties(42)
+        assert "Open" not in cloud.calls
+
+
+@_run
+async def test_missing_or_rejected_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch, login=False) as (cloud, client):
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE)
+        with pytest.raises(ArmMEAuthError):
+            await client.refresh()
+        cloud.replies["Token"] = [
+            web.json_response(
+                {"error": "invalid_grant", "error_description": "fixture-password"}, status=400
+            ),
+            web.Response(status=401),
+            {"access_token": "bad token"},
+        ]
+        for error in (ArmMEAuthError, ArmMEAuthError, ArmMERequestError):
+            with pytest.raises(error) as caught:
+                await client.login_password("fixture-user", _PASSWORD)
+            assert _PASSWORD not in "".join(traceback.format_exception(caught.value))
+        assert cloud.calls == ["Token"] * 3
+
+
+@_run
+async def test_invalid_inputs_do_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (cloud, client):
+        for bad in ("", "test/123", "\uff11\uff12", " 123"):
+            with pytest.raises(ValueError, match="digits"):
+                await client.read_snapshot(_DEVICE, bad)
+        for partition in (0, -1, True):
+            with pytest.raises(ValueError):
+                await client.read_snapshot(_DEVICE, _CODE, partition=partition)
+        with pytest.raises(ValueError):
+            await client.read_snapshot(replace(_DEVICE, device_type_id=0), _CODE)
+        for kwargs in (
+            {"timeout": 0},
+            {"timeout": float("inf")},
+            {"communicator_interval": -1},
+            {"communicator_interval": float("nan")},
+        ):
+            async with aiohttp.ClientSession() as session:
+                with pytest.raises(ValueError):
+                    AsyncArmMEClient(session, **kwargs)
+        assert cloud.calls == ["Token"]
