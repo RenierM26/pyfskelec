@@ -16,22 +16,41 @@ jobs:
       matrix:
         python-version: ["3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "${{ matrix.python-version }}"
-      - run: python -m pip install -e '.[test]'
-      - run: python -m pytest
+      - name: Install test dependencies
+        env:
+          TEST_EXTRAS: ${{ matrix.python-version == '3.14' && 'test,coverage' || 'test' }}
+        run: python -m pip install -e ".[$TEST_EXTRAS]"
+      - name: Run tests
+        if: matrix.python-version != '3.14'
+        run: python -m pytest
+      - name: Run tests with branch coverage
+        if: matrix.python-version == '3.14'
+        run: |
+          python -m coverage run -m pytest
+          python -m coverage report
+          python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+          python -m coverage xml
+      - name: Upload coverage report
+        if: matrix.python-version == '3.14'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: python-coverage
+          path: coverage.xml
+          if-no-files-found: error
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.14"
       - run: python -m pip install -e '.[test,lint]'
@@ -52,7 +71,40 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/build-package
+        with:
+          record-install-report: "true"
+      - name: Prepare the runtime dependency snapshot
+        run: |
+          python scripts/dependency_snapshot.py \
+            "$RUNNER_TEMP/pyfskelec-wheel-install.json" \
+            "$RUNNER_TEMP/pyfskelec-dependency-snapshot.json" \
+            --sha="$GITHUB_SHA" --ref="$GITHUB_REF" --run-id="$GITHUB_RUN_ID"
+      - name: Upload the runtime dependency snapshot
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: runtime-dependencies
+          path: ${{ runner.temp }}/pyfskelec-dependency-snapshot.json
+          if-no-files-found: error
+
+  runtime-dependencies:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: runtime-dependencies
+          path: ${{ runner.temp }}/runtime-dependencies
+      - name: Submit dependency snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" \
+            --input "$RUNNER_TEMP/runtime-dependencies/pyfskelec-dependency-snapshot.json"

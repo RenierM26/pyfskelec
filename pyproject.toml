@@ -34,7 +34,8 @@ Issues = "https://github.com/RenierM26/pyfskelec/issues"
 "Home Assistant integration" = "https://github.com/RenierM26/fsk_armme"
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "packaging>=24.2"]
+coverage = ["coverage>=7.10"]
 lint = [
     "codespell",
     "mypy",
@@ -57,6 +58,13 @@ namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["pyfskelec"]
+
+[tool.coverage.report]
+show_missing = true
 
 [tool.ruff]
 line-length = 100

@@ -38,6 +38,22 @@ python -m build
 python -m twine check --strict dist/*
 ```
 
+## View test coverage
+
+The Python 3.14 CI job includes a branch coverage summary and uploads
+`coverage.xml`. It does not enforce a minimum. To reproduce it locally:
+
+```bash
+python -m pip install -e '.[test,coverage]'
+python -m coverage run -m pytest
+python -m coverage report
+```
+
+CI also prepares a dependency snapshot from the wheel's clean install.
+Only pushes to `main` submit that snapshot to GitHub's dependency graph.
+It supplements the managed inventory with one resolved runtime environment;
+it is not a lock file or a promise about every downstream installation.
+
 ## Check release artifacts locally
 
 The package metadata, including the release version, lives in the

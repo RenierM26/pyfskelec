@@ -1,10 +1,15 @@
 name: Build and verify package
 description: Build the wheel and source archive and verify the installed wheel
 
+inputs:
+  record-install-report:
+    description: Record installed wheel dependencies in a temporary pip report
+    default: "false"
+
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v6
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
         python-version: "3.14"
 
@@ -21,10 +26,16 @@ runs:
     - name: Smoke test the installed wheel
       working-directory: ${{ runner.temp }}
       shell: bash
+      env:
+        RECORD_INSTALL_REPORT: ${{ inputs.record-install-report }}
       run: |
         smoke_env="$(mktemp -d)"
         python -m venv "$smoke_env"
-        "$smoke_env/bin/python" -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+        report_args=()
+        if [ "$RECORD_INSTALL_REPORT" = "true" ]; then
+          report_args=(--report "$RUNNER_TEMP/pyfskelec-wheel-install.json")
+        fi
+        "$smoke_env/bin/python" -m pip install "${report_args[@]}" "$GITHUB_WORKSPACE"/dist/*.whl
         "$smoke_env/bin/python" -m pip check
         "$smoke_env/bin/python" -I -m pyfskelec --help
         "$smoke_env/bin/pyfskelec" --help
