@@ -4,6 +4,16 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.1](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.1) — 2026-12-24
+
+- Reject inconsistent `ZoneId` positions and unconfirmed zone rows on
+  both HTTPS clients rather than attaching activity, faults or bypass
+  readings to another zone.
+- Distinguish omitted or null `AcFail` from an explicit clear with
+  `PartitionStatus.ac_fail_reported`; keep the legacy `ac_fail` boolean.
+- Expose `AsyncArmMEClient.panel_session_pending(device_id)` so consumers
+  can preserve a failed cleanup across reloads, including after cancellation.
+
 ## [0.3.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.0) — 2026-12-24
 
 **Upgrading from 0.2.0:** Python 3.13 or newer is still required. The base

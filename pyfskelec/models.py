@@ -615,11 +615,14 @@ class PartitionStatus:
     arm_failed: bool | None = None
     reset_required: bool | None = None
     exit_delay: bool | None = None
-    # The legacy bool defaults to False even when the panel omits the flag.
-    # Retain evidence separately so a newly reported False changes snapshot equality.
+    # Legacy booleans default to False when omitted. Preserve the distinction
+    # between missing and explicitly clear, including in snapshot equality.
+    ac_fail_reported: bool = field(default=False, init=False, repr=False)
     stay_armed1_reported: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.ac_fail:
+            object.__setattr__(self, "ac_fail_reported", True)
         if self.stay_armed1:
             object.__setattr__(self, "stay_armed1_reported", True)
 
@@ -681,7 +684,7 @@ class PartitionStatus:
     def from_json(data: dict[str, Any]) -> PartitionStatus:
         """Return a PartitionStatus parsed from an API payload."""
         result = PartitionStatus(
-            ac_fail=_panel_flag(data, "AcFail", default=False),
+            ac_fail=_optional_panel_flag(data, "AcFail") is True,
             away_armed=_panel_flag(data, "AwayArmed"),
             stay_armed1=_panel_flag(data, "StayArmed1", default=False),
             alarmed=_panel_flag(data, "Alarmed"),
@@ -702,6 +705,8 @@ class PartitionStatus:
             reset_required=_optional_panel_flag(data, "ResetRequired"),
             exit_delay=_optional_panel_flag(data, "ExitDelay"),
         )
+        if data.get("AcFail") is not None:
+            object.__setattr__(result, "ac_fail_reported", True)
         if "StayArmed1" in data:
             object.__setattr__(result, "stay_armed1_reported", True)
         return result

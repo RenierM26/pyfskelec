@@ -83,8 +83,17 @@ and `alarm_state`. The requested partition is one-based. An empty or short
 list can be a valid response without a row for that partition. In that case
 the three properties return `None`, `False` and `AlarmState.UNKNOWN`, respectively.
 The other partition rows and the separately read zone and communicator data
-are still usable. An explicitly failed partition row or a reported partition
-number that disagrees with the list position raises `ArmMERequestError`.
+are still usable. Both HTTP clients reject an explicitly failed row, or a
+`Partition` or `ZoneId` that is not the one-based integer position of the row,
+with `ArmMERequestError`. Rows without an ID retain the positional convention.
+A sparse list with mismatched IDs fails the read rather than supplying another
+zone's activity, faults or bypass state.
+
+For AC diagnostics use `row.ac_fail if row.ac_fail_reported else None`.
+The legacy `ac_fail` boolean alone cannot distinguish a clear fault from
+an omitted or null `AcFail`. Report presence participates in equality, and
+the ArmME MQTT status word always reports the AC bit.
+
 `PanelStateUpdate.available` describes the poll, not the presence of a
 specific partition.
 
@@ -150,9 +159,12 @@ each request, not the whole poll. There is no background task or timer.
   receives one close attempt, even on cancellation or a parsing error.
   If an open or close is uncertain, `PanelSessionError` (a subclass of
   `ArmMERequestError`) blocks further opens for that device on this client.
-  Cancellation still propagates; a later read reports any remaining guard.
-  Only replace the client after confirming the session has ended. The
-  guard is local to the client, not shared across processes or restarts.
+  Cancellation still propagates. After awaiting the transaction (including
+  cancellation), call `client.panel_session_pending(device.device_id)` to
+  check for a remaining guard without network I/O. It also returns true
+  during an active session. Do not retry Close. Only replace the client
+  after confirming the session has ended; persist any outstanding guard
+  across automatic reloads. The SDK tracks it only on the current client.
 
 ## Verified HTTPS controls
 
