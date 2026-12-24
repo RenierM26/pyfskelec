@@ -56,6 +56,11 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
   Open during a snapshot or verified control. If the saved code was used,
   suspend automatic attempts and ask the user to check the code and permissions.
   A different one-off code or a refused action is not evidence against the saved code.
+  In `except asyncio.CancelledError as exc`, also check
+  `isinstance(exc.__cause__, PanelOpenRejectedError)` before re-raising.
+  Compare the code used for the attempt to the **current** stored code, since
+  reconfiguration can complete while Open is in flight. Preserve an uncertain
+  session regardless of any credential change.
 - Map rejected credentials (`ArmMEAuthError`) to `ConfigEntryAuthFailed`.
   Catch `PanelSessionError` **before** `ArmMERequestError`: suspend panel
   access until the previous session is confirmed closed or expired. Do

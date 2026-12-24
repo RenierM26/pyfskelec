@@ -58,6 +58,7 @@ from .exceptions import (
     ArmMEError,
     ArmMERequestError,
     CommandUnconfirmedError,
+    PanelOpenRejectedError,
     PanelSessionError,
 )
 from .models import (
@@ -103,12 +104,16 @@ async def _settle(task: asyncio.Task[_T]) -> _T:
     """Settle a dispatched panel POST before releasing the session on cancellation."""
     try:
         return await asyncio.shield(task)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancelled:
         while not task.done():
             with suppress(asyncio.CancelledError, ArmMEError):
                 await asyncio.shield(task)
         if not task.cancelled():
-            task.exception()  # Observe failure even when propagating cancellation.
+            # Only a definite Open refusal invalidates the attempted credentials.
+            # Keep it local to this cancellation, not on the shared client.
+            failure = task.exception()
+            if isinstance(failure, PanelOpenRejectedError):
+                raise cancelled from failure
         raise
 
 

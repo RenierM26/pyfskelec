@@ -159,8 +159,13 @@ each request, not the whole poll. There is no background task or timer.
   receives one close attempt, even on cancellation or a parsing error.
   If an open or close is uncertain, `PanelSessionError` (a subclass of
   `ArmMERequestError`) blocks further opens for that device on this client.
-  Cancellation still propagates. After awaiting the transaction (including
-  cancellation), call `client.panel_session_pending(device.device_id)` to
+  Cancellation still propagates. If Open explicitly refuses the request
+  while cancellation is pending, the original `asyncio.CancelledError` has
+  a `PanelOpenRejectedError` as its `__cause__`. Catch cancellation around
+  the SDK call itself, check that cause and re-raise. It applies only to
+  the attempted code on that transaction, not a later call or a refused write.
+  After awaiting the transaction (including cancellation), call
+  `client.panel_session_pending(device.device_id)` to
   check for a remaining guard without network I/O. It also returns true
   during an active session. Do not retry Close. Only replace the client
   after confirming the session has ended; persist any outstanding guard
