@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.3](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.3) — 2026-12-24
+
 - Preserve an explicit Open refusal that settles during async cancellation
   as the `PanelOpenRejectedError` cause of the original `CancelledError`.
   Consumers can avoid retrying refused credentials without losing cancellation.
