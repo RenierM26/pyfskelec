@@ -25,14 +25,29 @@ An authenticated request refreshes an expiring token when a refresh token is
 available. A 401 can trigger one refresh and retry. Keep token bundles,
 including their `.raw` dictionaries, out of logs.
 
+A valid device list can be empty. Each row must be an object, and its
+`PartitionAccess` must be an array of objects, `null`, or omitted. If a
+successful discovery response cannot be parsed, `list_devices()` raises an
+`ArmMERequestError` without including response contents. A bad device row is
+reported by its one-based position; no partial list is returned. Both lookup
+methods propagate this error and return `None` only for a valid list with no
+matching device.
+
 ## Sessions and reads
 
-Call `start_session(device, panel_code)` to obtain
-`(session_id, DeviceOpenInfo)`. It raises if the panel does not confirm the
-open. Pass that session ID to the status reads for the same device. Call
-`close_connection(device_id)` in a `finally` block after a confirmed open; the
-returned `OperationResult.succeeded` indicates whether the close was confirmed.
-Closing a panel connection and closing the HTTP session are separate operations.
+Use `with client.panel_session(device, panel_code) as (session_id, open_info):`
+for a managed panel connection. It yields only after the panel confirms the
+open. Pass the session ID to reads for that device inside the block. The helper
+attempts to close the connection when leaving the block, even if a read raises.
+A rejected or malformed close acknowledgement raises `ArmMERequestError` if the
+block otherwise succeeded. If both the block and cleanup fail, the original
+error propagates and the SDK logs a warning without the close response body.
+
+For manual lifecycle control, `start_session(device, panel_code)` returns the
+same tuple. Call `close_connection(device_id)` in a `finally` block after a
+confirmed open. A valid close response returns `OperationResult` with the
+reported boolean `succeeded`; a malformed acknowledgement raises
+`ArmMERequestError`. Closing a panel connection does not close the HTTP session.
 
 | Method | Result |
 | --- | --- |
@@ -46,8 +61,8 @@ An empty list is a list response, not an `ApiFailure`. Use
 `map_zone_status_to_names(zones, properties.names.zone_names)` with a list of
 zone rows to get `(name, is_active, bypassed)` tuples; missing names fall back
 to `Zone 1`, `Zone 2`, and so on. `poll_loop(device, panel_code, partition=1)`
-is a logging-oriented helper, not a data-returning loop. It attempts cleanup
-for every confirmed session.
+is a logging-oriented helper, not a data-returning loop. It uses
+`panel_session()` and does not reopen a connection after an unconfirmed close.
 
 ## Status models
 

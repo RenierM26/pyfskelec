@@ -325,3 +325,171 @@ def test_zone_failure_closes_only_sessions_that_opened(
     request.side_effect = replies
     client.poll_loop(_DEVICE, "fixture-code", session_id=_SESSION)
     assert _operations(request) == [*prefix, "ComStatus", "PartitionStatusAll", "Close"]
+
+
+@pytest.mark.parametrize("succeeded", [False, "false"], ids=["rejected", "malformed"])
+def test_unconfirmed_close_fails_an_otherwise_successful_poll(
+    authorized: tuple[ArmMEClient, Mock], succeeded: object
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _reply({"Succeeded": True}),
+        _reply({"DeviceId": 2}),
+        _reply([{"IsActive": False, "Bypassed": False}]),
+        _reply({}),
+        _reply([{"AwayArmed": False, "Alarmed": False}]),
+        _reply({"Succeeded": succeeded, "Message": _SECRET}),
+    ]
+
+    with pytest.raises(ArmMERequestError, match="DeviceConnection/Close") as exc:
+        client.poll_loop(_DEVICE, "fixture-code", session_id=_SESSION)
+
+    _assert_no_credential(exc.value)
+    assert _operations(request) == [
+        "Open",
+        "GetDeviceProperties",
+        "ZoneStatus",
+        "ComStatus",
+        "PartitionStatusAll",
+        "Close",
+    ]
+
+
+def test_rejected_close_prevents_reconnection(authorized: tuple[ArmMEClient, Mock]) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _reply({"Succeeded": True}),
+        _reply({"DeviceId": 2}),
+        _reply({"Succeeded": False}),
+        _reply({"Succeeded": False, "Message": _SECRET}),
+        # An old client could mistakenly reopen and finish normally.
+        _reply({"Succeeded": True}),
+        _reply({}),
+        _reply([{"AwayArmed": False, "Alarmed": False}]),
+        _reply({"Succeeded": True}),
+    ]
+
+    with pytest.raises(ArmMERequestError, match="DeviceConnection/Close") as exc:
+        client.poll_loop(_DEVICE, "fixture-code", session_id=_SESSION)
+
+    _assert_no_credential(exc.value)
+    assert _operations(request) == ["Open", "GetDeviceProperties", "ZoneStatus", "Close"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {"Message": _SECRET},
+        {"Succeeded": 1},
+        {"Succeeded": "true"},
+        {"Succeeded": True, "CustomErrorCode": [_SECRET]},
+        f"not JSON: {_SECRET}",
+    ],
+    ids=["null", "array", "missing-flag", "numeric-flag", "string-flag", "bad-code", "bad-json"],
+)
+def test_close_connection_rejects_malformed_acknowledgements(
+    authorized: tuple[ArmMEClient, Mock], payload: object
+) -> None:
+    client, request = authorized
+    request.side_effect = [_reply(payload)]
+
+    with pytest.raises(ArmMERequestError, match="DeviceConnection/Close") as exc:
+        client.close_connection(_DEVICE.device_id)
+
+    _assert_no_credential(exc.value)
+    assert _operations(request) == ["Close"]
+
+
+@pytest.mark.parametrize("succeeded", [True, False], ids=["confirmed", "rejected"])
+def test_close_connection_preserves_reported_result(
+    authorized: tuple[ArmMEClient, Mock], succeeded: bool
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _reply({"Succeeded": succeeded, "Message": "fixture", "CustomErrorCode": 5})
+    ]
+
+    result = client.close_connection(_DEVICE.device_id)
+
+    assert result.succeeded is succeeded
+    assert result.message == "fixture"
+    assert result.custom_error_code == 5
+    request.assert_called_once_with(
+        "POST",
+        "https://example.invalid/api/DeviceConnection/Close",
+        timeout=client.timeout,
+        json={"deviceId": 2, "MobileClientId": "fixture"},
+        headers={"Content-Type": "application/json"},
+    )
+
+
+def test_panel_session_yields_confirmed_open_and_closes(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _reply({"Succeeded": True, "VersionNumber": "fixture-firmware"}),
+        _reply({"Succeeded": True}),
+    ]
+
+    with client.panel_session(
+        _DEVICE,
+        "fixture-code",
+        app_version="fixture-version",
+        longitude=1.0,
+        latitude=2.0,
+        accuracy=3.0,
+        session_id=_SESSION,
+    ) as (sid, info):
+        assert _operations(request) == ["Open"]
+        assert sid == _SESSION
+        assert info.version_number == "fixture-firmware"
+        assert info.succeeded is True
+
+    assert _operations(request) == ["Open", "Close"]
+    open_payload = request.call_args_list[0].kwargs["json"]
+    assert json.loads(open_payload["data"]) == {"appVersion": "fixture-version"}
+    assert (open_payload["Longitude"], open_payload["Latitude"], open_payload["Accuracy"]) == (
+        1.0,
+        2.0,
+        3.0,
+    )
+
+
+def test_panel_session_preserves_body_error_when_close_is_rejected(
+    authorized: tuple[ArmMEClient, Mock], caplog: pytest.LogCaptureFixture
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _reply({"Succeeded": True}),
+        _reply({"Succeeded": False, "Message": _SECRET}),
+    ]
+    original = RuntimeError("fixture read error")
+
+    with (
+        pytest.raises(RuntimeError, match="fixture read error") as exc,
+        client.panel_session(_DEVICE, "fixture-code", session_id=_SESSION),
+    ):
+        raise original
+
+    assert exc.value is original
+    assert _operations(request) == ["Open", "Close"]
+    assert "Could not confirm closing connection" in caplog.text
+    assert _SECRET not in caplog.text
+
+
+def test_panel_session_does_not_close_an_unconfirmed_open(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [_reply({"Succeeded": False})]
+
+    with (
+        pytest.raises(ArmMERequestError, match="DeviceConnection/Open"),
+        client.panel_session(_DEVICE, "fixture-code", session_id=_SESSION),
+    ):
+        pytest.fail("Unconfirmed session was yielded")
+
+    assert _operations(request) == ["Open"]

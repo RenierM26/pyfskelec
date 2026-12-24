@@ -60,6 +60,81 @@ def test_device_discovery_rejects_wrong_payload_shape(
         client.list_devices()
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        [],
+        {"DeviceId": "fixture-private-device"},
+        {"DeviceId": None},
+        {"DeviceId": float("inf")},
+        {"PartitionAccess": {}},
+        {"PartitionAccess": [{"Partition": 1}, None]},
+        {"PartitionAccess": [{"Role": "fixture-private-device"}]},
+    ],
+    ids=[
+        "null-row",
+        "array-row",
+        "invalid-device-id",
+        "null-device-id",
+        "unrepresentable-device-id",
+        "partition-access-object",
+        "invalid-access-row",
+        "invalid-access-role",
+    ],
+)
+def test_device_discovery_rejects_invalid_rows(
+    client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, row: object
+) -> None:
+    monkeypatch.setattr(client, "get_json", lambda _: [{"DeviceId": 2}, row])
+
+    with pytest.raises(ArmMERequestError, match=r"Unexpected device list payload.*row 2") as exc:
+        client.list_devices()
+
+    assert "fixture-private-device" not in str(exc.value)
+    assert exc.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [("get_device_by_id", 2), ("get_device_by_serial", "001")],
+)
+def test_device_lookup_does_not_hide_a_malformed_list(
+    client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, method: str, value: int | str
+) -> None:
+    monkeypatch.setattr(client, "get_json", lambda _: [{"DeviceId": 2, "SerialNo": "001"}, None])
+
+    with pytest.raises(ArmMERequestError, match=r"Unexpected device list payload.*row 2"):
+        getattr(client, method)(value)
+
+
+def test_empty_device_list_is_valid(client: ArmMEClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "get_json", lambda _: [])
+
+    assert client.list_devices() == []
+    assert client.get_device_by_id(2) is None
+    assert client.get_device_by_serial("001") is None
+
+
+def test_device_discovery_preserves_partition_roles_and_optional_defaults(
+    client: ArmMEClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        client,
+        "get_json",
+        lambda _: [
+            {"DeviceId": "2", "PartitionAccess": [{"Partition": 1, "Role": "3"}]},
+            {"DeviceId": 3, "PartitionAccess": None},
+            {"DeviceId": 4, "PartitionAccess": []},
+        ],
+    )
+
+    first, second, third = client.list_devices()
+    assert first.device_id == 2
+    assert [(access.partition, access.role) for access in first.partition_access] == [(1, 3)]
+    assert second.partition_access == third.partition_access == []
+
+
 def test_device_properties_preserve_config_names(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

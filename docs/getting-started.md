@@ -20,7 +20,11 @@ in a separate virtual environment.
 
 Start with the [README quick start](../README.md#library-usage). Use
 `list_devices()` to find the device, or `get_device_by_serial()` if you
-already know its serial number. Discovery does not require a panel code.
+already know its serial number. Discovery does not require a panel code. A
+valid device list can be empty; a malformed discovery response raises
+`ArmMERequestError` rather than looking like a missing device. See the
+[discovery reference](api-reference.md#authentication-and-discovery).
+
 For current signal and connection details, pass `device.device_id` to
 [`get_device_realtime_properties()`](api-reference.md#devicerealtimeproperties)
 after logging in. That read does not open a panel session.
@@ -37,7 +41,7 @@ import logging
 
 import requests
 
-from pyfskelec import ApiFailure, ArmMEClient, ArmMEError
+from pyfskelec import ApiFailure, ArmMEClient
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +53,7 @@ with requests.Session() as session:
         raise SystemExit("No authorized device matches that serial.")
 
     panel_code = getpass("Panel code: ")
-    session_id, _ = client.start_session(device, panel_code)
-    try:
+    with client.panel_session(device, panel_code) as (session_id, _):
         partitions = client.partition_status_all(
             device.device_type_id, device.device_id, panel_code, session_id=session_id
         )
@@ -72,14 +75,6 @@ with requests.Session() as session:
             device.device_type_id, device.device_id, panel_code, session_id=session_id
         )
         print(f"Communicator voltage: {comm.system_voltage}")
-    finally:
-        try:
-            result = client.close_connection(device.device_id)
-        except (ArmMEError, requests.RequestException):
-            logger.warning("Could not close the panel connection.")
-        else:
-            if not result.succeeded:
-                logger.warning("The panel did not confirm connection cleanup.")
 ```
 
 See the [status model reference](api-reference.md#status-models) for optional
