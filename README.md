@@ -76,7 +76,7 @@ For operations that send a panel code, the client reports HTTP errors by endpoin
 
 - An explicit OAuth `invalid_grant` response raises `ArmMEAuthError`, so a caller can ask for credentials again. Other token endpoint failures raise `ArmMERequestError`. A malformed replacement token does not overwrite the installed credentials.
 - Malformed panel status responses raise `ArmMERequestError`. New optional partition and zone fields distinguish unknown values from `False`. See the [status model reference](docs/api-reference.md#status-models) for the supported fields and defaults.
-- `start_session()` requires a confirmed open before returning a session ID. `poll_loop()` attempts cleanup even when a later request fails and preserves the original polling error if cleanup also fails.
+- Use [`panel_session()`](docs/api-reference.md#sessions-and-reads) to open a confirmed session and attempt cleanup on exit. A rejected close stops `poll_loop()` from reconnecting. If the read and cleanup both fail, the original error is preserved.
 
 ## Development
 

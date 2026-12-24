@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 _REALTIME_PROPERTIES = "/api/AlarmPanelConfig/GetDeviceRealtimeProperties"
 _OPEN_CONNECTION = "/api/DeviceConnection/Open"
+_CLOSE_CONNECTION = "/api/DeviceConnection/Close"
 _PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
 _ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
 _COM_STATUS = "/api/AlarmSystem/ComStatus"
@@ -524,13 +525,22 @@ class ArmMEClient:
         return _parse_panel_object(data, DeviceOpenInfo.from_json, _OPEN_CONNECTION, panel_code)
 
     def close_connection(self, device_id: int) -> OperationResult:
-        """POST /api/DeviceConnection/Close."""
+        """Close the panel connection and return its reported acknowledgement."""
         payload = {
             "deviceId": int(device_id),
             "MobileClientId": self.client_id,
         }
-        data = self.post_json("/api/DeviceConnection/Close", payload=payload)
-        return OperationResult.from_json(data)
+        try:
+            data = self.post_json(_CLOSE_CONNECTION, payload=payload)
+        except requests.exceptions.JSONDecodeError:
+            data = None
+
+        if isinstance(data, dict) and isinstance(data.get("Succeeded"), bool):
+            try:
+                return OperationResult.from_json(data)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        raise ArmMERequestError(f"Unexpected {_CLOSE_CONNECTION} payload")
 
     # ---------- Domain: alarm system ----------
 
@@ -893,6 +903,49 @@ class ArmMEClient:
             raise ArmMERequestError(f"POST {_OPEN_CONNECTION}: session not confirmed")
         return sid, open_info
 
+    @contextmanager
+    def panel_session(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        app_version: str = DEFAULT_APP_VERSION,
+        longitude: float | None = None,
+        latitude: float | None = None,
+        accuracy: float | None = None,
+        session_id: str | None = None,
+    ) -> Iterator[tuple[str, DeviceOpenInfo]]:
+        """Yield a confirmed session and attempt to close it on exit."""
+        logger.info("Opening connection for device %s", device.device_id)
+        opened = self.start_session(
+            device,
+            panel_code,
+            app_version=app_version,
+            longitude=longitude,
+            latitude=latitude,
+            accuracy=accuracy,
+            session_id=session_id,
+        )
+
+        body_failed = True
+        try:
+            yield opened
+            body_failed = False
+        finally:
+            logger.info("Closing connection for device %s", device.device_id)
+            try:
+                if not self.close_connection(device.device_id).succeeded:
+                    raise ArmMERequestError(
+                        f"POST {_CLOSE_CONNECTION}: session close not confirmed"
+                    )
+            except Exception:
+                # Cleanup must not hide the original error from the caller's block.
+                if not body_failed:
+                    raise
+                logger.warning(
+                    "Could not confirm closing connection for device %s", device.device_id
+                )
+
     @staticmethod
     def map_zone_status_to_names(
         zone_status: Iterable[ZoneStatus],
@@ -915,7 +968,9 @@ class ArmMEClient:
         session_id: str | None = None,
     ) -> None:
         """Poll the panel and attempt to close each confirmed session."""
-        with self._polling_session(device, panel_code, app_version, session_id) as sid:
+        with self.panel_session(
+            device, panel_code, app_version=app_version, session_id=session_id
+        ) as (sid, _):
             props = self.get_device_properties(device.device_id)
             zones = self.zone_status(
                 device.device_type_id,
@@ -931,33 +986,10 @@ class ArmMEClient:
                     logger.info("%s: active=%s bypassed=%s", name, active, bypassed)
                 self._log_panel_status(device, panel_code, sid)
                 return
-            logger.warning("Zone status failure detected, attempting reconnection")
 
-        with self._polling_session(device, panel_code, app_version, None) as sid:
+        logger.warning("Zone status failure detected, attempting reconnection")
+        with self.panel_session(device, panel_code, app_version=app_version) as (sid, _):
             self._log_panel_status(device, panel_code, sid)
-
-    @contextmanager
-    def _polling_session(
-        self, device: DeviceSummary, panel_code: str, app_version: str, session_id: str | None
-    ) -> Iterator[str]:
-        logger.info("Opening connection for device %s", device.device_id)
-        sid, _ = self.start_session(
-            device, panel_code, app_version=app_version, session_id=session_id
-        )
-
-        poll_failed = True
-        try:
-            yield sid
-            poll_failed = False
-        finally:
-            logger.info("Closing connection for device %s", device.device_id)
-            try:
-                self.close_connection(device.device_id)
-            except Exception:
-                # A secondary cleanup failure must not hide the original poll failure.
-                if not poll_failed:
-                    raise
-                logger.warning("Could not close connection for device %s", device.device_id)
 
     def _log_panel_status(self, device: DeviceSummary, panel_code: str, session_id: str) -> None:
         com_status = self.get_com_status(
