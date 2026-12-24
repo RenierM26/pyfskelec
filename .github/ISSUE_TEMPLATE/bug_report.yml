@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a reproducible problem in the pyfskelec library
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Do not share account details, passwords, tokens,
+        panel codes, session or device identifiers, serial numbers, or full
+        request URLs. Use redacted logs or synthetic examples.
+  - type: input
+    id: sdk-version
+    attributes:
+      label: pyfskelec version or commit
+      placeholder: 0.1.4
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      placeholder: "3.14"
+    validations:
+      required: true
+  - type: input
+    id: home-assistant-versions
+    attributes:
+      label: Home Assistant and FSK ArmME versions
+      description: Leave blank if you use the library directly.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Describe the smallest reproduction, what you expected, and what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: redacted-details
+    attributes:
+      label: Redacted error or example response
+      description: Optional. Remove private values before pasting.
+      render: text

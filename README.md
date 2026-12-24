@@ -1,40 +1,33 @@
 # pyfskelec
 
+[![PyPI](https://img.shields.io/pypi/v/pyfskelec)](https://pypi.org/project/pyfskelec/)
 [![CI](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml/badge.svg)](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml)
 
-Unofficial Python client for ArmME / MiFalcon alarm systems. It is used by the [fsk_armme Home Assistant integration](https://github.com/RenierM26/fsk_armme), which installs the version pinned in its integration manifest.
+Unofficial Python client for ArmME / MiFalcon alarm systems.
+
+**Using Home Assistant?** [FSK ArmME](https://github.com/RenierM26/fsk_armme) installs
+its pinned SDK version for you. See the
+[Home Assistant guide](https://github.com/RenierM26/pyfskelec/blob/main/docs/home-assistant.md)
+for compatibility and panel coverage.
 
 > ⚠️ This project is not affiliated with or endorsed by the ArmME / MiFalcon vendor. Use at your own risk and abide by the terms of service of the cloud API.
 
----
-
-## Features
-
-- Password and refresh-token authentication against the `/Token` endpoint
-- Device discovery: list devices, fetch capabilities, properties, realtime communicator readings, and company branding
-- Connection control: open/close session, ping the panel, retrieve COM status
-- Alarm-system polling helpers: partitions, zones, and COM settings status
-- Push registration helper
-- Typed data models with dataclass parsing utilities
-- CLI (`python -m pyfskelec`) to quickly inspect accounts and panels
-
-## Documentation
-
-- [Getting started](docs/getting-started.md): set up a client, discover devices, and read panel status.
-- [Monitoring API reference](docs/api-reference.md): methods, return types, status fields, and errors.
-- [Home Assistant compatibility](docs/home-assistant.md): integration pins, testing, and panel coverage.
-
-The guides describe the library in this repository. Installed releases can lag behind it.
-
 ## Installation
 
-Requires Python 3.10 or newer.
+The published package requires Python 3.10 or newer. CI tests Python 3.13,
+3.14, and 3.15.
 
 ```bash
 python -m pip install pyfskelec
 ```
 
-Or install from source:
+This installs the [PyPI release](https://pypi.org/project/pyfskelec/). The
+guides follow `main` and may describe features that are not on PyPI yet. See
+[Unreleased changes](https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md#unreleased)
+for the difference.
+
+To try unreleased code, install the source checkout in a separate virtual
+environment:
 
 ```bash
 git clone https://github.com/RenierM26/pyfskelec.git
@@ -72,39 +65,29 @@ Omit the optional `--password` flag to use the password prompt instead of puttin
 
 For operations that send a panel code, the client reports HTTP errors by endpoint and status without dumping the full URL or response body. Avoid HTTP debug logging with real panel credentials: the underlying HTTP library can log the request URL separately.
 
+## Documentation
+
+- [Getting started](https://github.com/RenierM26/pyfskelec/blob/main/docs/getting-started.md): discover devices and read a panel snapshot.
+- [Monitoring API reference](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md): typed models, session management, and status reads.
+- [Changelog](https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md): released and unreleased changes.
+
+The SDK also provides account and device metadata, push registration, and
+panel control helpers. Availability depends on the panel and firmware.
+
 ## Client error handling
 
-- An explicit OAuth `invalid_grant` response raises `ArmMEAuthError`, so a caller can ask for credentials again. Other token endpoint failures raise `ArmMERequestError`. A malformed replacement token does not overwrite the installed credentials.
-- Malformed panel status responses raise `ArmMERequestError`. New optional partition and zone fields distinguish unknown values from `False`. See the [status model reference](docs/api-reference.md#status-models) for the supported fields and defaults.
-- Use [`panel_session()`](docs/api-reference.md#sessions-and-reads) to open a confirmed session and attempt cleanup on exit. A rejected close stops `poll_loop()` from reconnecting. If the read and cleanup both fail, the original error is preserved.
-
-## Development
-
-Run the checks from an activated virtual environment:
-
-```bash
-python -m pip install -e '.[test,lint]'
-python -m pip check
-python -m ruff check .
-python -m ruff format --check .
-codespell pyfskelec tests docs setup.py README.md pyproject.toml .github
-python -m mypy .
-python -m pyright pyfskelec
-python -m pip_audit --progress-spinner off --skip-editable
-python -m pytest
-```
-
-CI tests Python 3.13, 3.14, and 3.15. The lint job runs on Python 3.14 and keeps Python 3.10 as the compatibility target. The tests use synthetic API responses and do not need a cloud account, Home Assistant installation, or alarm panel.
+See the [error reference](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md#errors)
+to distinguish rejected credentials, unavailable state, and malformed
+responses. The [session guide](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md#sessions-and-reads)
+explains how to manage a panel connection and handle cleanup errors.
 
 ## Contributing
 
-Pull requests are welcome! Please:
-
-1. Fork the repository and create a feature branch
-2. Add tests or fixtures when possible
-3. Run the development checks above
-4. Submit a PR with a clear description
+See the [contributor guide](https://github.com/RenierM26/pyfskelec/blob/main/CONTRIBUTING.md)
+for setup, offline tests, and lint checks. Use the
+[bug-report form](https://github.com/RenierM26/pyfskelec/issues/new?template=bug_report.yml)
+for SDK bugs, and redact private data before sharing output.
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE).
+GPL-3.0 — see [LICENSE](https://github.com/RenierM26/pyfskelec/blob/main/LICENSE).
