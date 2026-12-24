@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from .client import ArmMEClient, new_session_id
-from .exceptions import ArmMEAuthError, ArmMEError, ArmMERequestError
+from .exceptions import (
+    ArmMEAuthError,
+    ArmMEError,
+    ArmMERequestError,
+    CommandRejectedError,
+    CommandUnconfirmedError,
+    PanelSessionError,
+)
 from .models import (
     AccountProfile,
     AccountSubscriptions,
@@ -40,6 +47,8 @@ __all__ = [
     "ArmMERequestError",
     "ComSettingStatus",
     "ComStatus",
+    "CommandRejectedError",
+    "CommandUnconfirmedError",
     "CompanyInfo",
     "DeviceCapability",
     "DeviceConfigNames",
@@ -49,6 +58,7 @@ __all__ = [
     "DeviceRealtimeProperties",
     "DeviceSummary",
     "OperationResult",
+    "PanelSessionError",
     "PanelSnapshot",
     "PanelStateUpdate",
     "PartitionAccess",

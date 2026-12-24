@@ -1,0 +1,461 @@
+"""Exercise both public clients over real loopback HTTP, without a live account."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from functools import wraps
+import traceback
+from typing import Any, ParamSpec
+from uuid import UUID
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+import pytest
+import requests
+
+from pyfskelec import (
+    ArmMEAuthError,
+    ArmMEClient,
+    ArmMERequestError,
+    CommandRejectedError,
+    CommandUnconfirmedError,
+    DeviceSummary,
+    PanelSessionError,
+    PartitionAccess,
+    PartitionStatus,
+    ZoneStatus,
+    async_client,
+    client,
+)
+from pyfskelec.async_client import AsyncArmMEClient
+from pyfskelec.const import DEFAULT_CLIENT_ID
+
+_P = ParamSpec("_P")
+_BOTH = pytest.mark.parametrize("transport", ["async", "sync"])
+_DEVICE = DeviceSummary.from_json(
+    {"DeviceId": 42, "DeviceTypeId": 7, "IsRest": True, "Enabled": True}
+)
+_CODE = "001279"
+_CAP = {
+    "DeviceTypeId": 7,
+    "RestApi": True,
+    "HasPanel": True,
+    "Partitions": 2,
+    "Zones": 3,
+    "StayArms": 2,
+    "PartitionAllStatus": True,
+    "ZoneStatus": True,
+    "ZoneBypass": True,
+    "AwayArm": True,
+    "StayArm": True,
+    "SleepArm": True,
+    "Disarm": True,
+}
+_OFF = {
+    "AwayArmed": False,
+    "StayArmed1": False,
+    "StayArmed2": False,
+    "SleepArmed": False,
+    "Alarmed": False,
+}
+_AWAY = {**_OFF, "AwayArmed": True}
+_ZONE = {"IsActive": False, "Bypassed": False}
+_ZEROS = {"Latitude": 0.0, "Longitude": 0.0, "Accuracy": 0.0}
+_READ = "PartitionStatusAll"
+_CAPS = "GetDeviceCapability"
+_OK = {"Succeeded": True}
+_INITIAL: dict[str, object] = {
+    "Token": {"access_token": "fixture", "refresh_token": "more"},
+    _CAPS: _CAP,
+    _READ: [_AWAY, _OFF],
+    "ZoneStatus": [_ZONE, _ZONE],
+    "ComStatus": {"Inputs": [], "Outputs": []},
+}
+
+
+def _run(test: Callable[_P, Coroutine[Any, Any, None]]) -> Callable[_P, None]:
+    @wraps(test)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        asyncio.run(test(*args, **kwargs))
+
+    return run
+
+
+class _Panel:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.paths: list[str] = []
+        self.writes: list[dict[str, object]] = []
+        self.replies: dict[str, list[object]] = {}
+        self.block: str | None = None
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.sdk: ArmMEClient | AsyncArmMEClient
+
+    async def respond(self, request: web.Request) -> web.Response:
+        name = "Token" if request.path == "/Token" else request.path.split("/")[3]
+        self.calls.append(name)
+        self.paths.append(request.path)
+        if name != "Token":
+            assert request.headers["Authorization"] == "Bearer fixture"
+            if name in (_CAPS, _READ, "ZoneStatus", "ComStatus"):
+                assert request.method == "GET"
+            else:
+                assert request.method == "POST"
+                if name not in ("Open", "Close"):
+                    self.writes.append(await request.json())
+        if name == self.block:
+            self.started.set()
+            await self.resume.wait()
+        queue = self.replies.get(name)
+        reply = queue.pop(0) if queue else _INITIAL.get(name, _OK)
+        if isinstance(reply, web.Response):
+            return reply
+        return web.json_response(reply)
+
+    async def invoke(
+        self,
+        method: str = "set_partition_mode",
+        *,
+        device: DeviceSummary = _DEVICE,
+        code: str = _CODE,
+        **kwargs: Any,
+    ) -> Any:
+        fn = getattr(self.sdk, method)
+        if isinstance(self.sdk, ArmMEClient):
+            return await asyncio.to_thread(fn, device, code, partition=2, **kwargs)
+        return await fn(device, code, partition=2, **kwargs)
+
+
+@asynccontextmanager
+async def _server(monkeypatch: pytest.MonkeyPatch, transport: str) -> AsyncIterator[_Panel]:
+    panel = _Panel()
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", panel.respond)
+    async with TestServer(app) as server, aiohttp.ClientSession(raise_for_status=True) as session:
+        base = str(server.make_url("/")).rstrip("/")
+        monkeypatch.setattr(async_client, "DEFAULT_BASE_URL", base)
+        monkeypatch.setattr(async_client, "DEFAULT_CLIENT_SECRET", "fixture")
+        for module in (async_client, client):
+            monkeypatch.setattr(module, "READ_DELAYS", (0, 0.001, 0.001))
+        with requests.Session() as sync_session:
+            sync_session.trust_env = False
+            if transport == "async":
+                panel.sdk = AsyncArmMEClient(session, timeout=3)
+                await panel.sdk.login_password("test", "test")
+            else:
+                panel.sdk = ArmMEClient(
+                    base, client_secret="fixture", session=sync_session, timeout=3
+                )
+                await asyncio.to_thread(panel.sdk.login_password, "test", "test")
+            panel.calls.clear()
+            panel.paths.clear()
+            yield panel
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    ("mode", "profile", "action", "flag", "extra"),
+    [
+        ("away", 1, "AwayArm", "AwayArmed", {}),
+        ("stay", 1, "StayArm", "StayArmed1", {"StayId": 1}),
+        ("stay", 2, "StayArm", "StayArmed2", {"StayId": 2}),
+        ("sleep", 1, "SleepArm", "SleepArmed", _ZEROS),
+        ("disarm", 1, "Disarm", "StayArmed2", {}),
+        ("disarm", 1, "Disarm", "SleepArmed", {}),
+    ],
+)
+@_run
+async def test_verified_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+    mode: str,
+    profile: int,
+    action: str,
+    flag: str,
+    extra: dict[str, object],
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        before, after = _OFF, {**_OFF, flag: True}
+        if mode == "disarm":
+            before, after = after, before
+        # The other partition already reports the target. Only row 2 matters.
+        panel.replies[_READ] = [[after, before], [after, before], [before, after]]
+        result = await panel.invoke(mode=mode, stay_id=profile)
+        assert result == PartitionStatus.from_json(after)
+        assert panel.calls == [_CAPS, "Open", _READ, action, _READ, _READ, "Close"]
+        sid = panel.paths[2].split("/")[-1]
+        UUID(sid)
+        assert panel.paths[0] == f"/api/AlarmPanelConfig/GetDeviceCapability/{DEFAULT_CLIENT_ID}/42"
+        assert panel.paths[3] == f"/api/AlarmSystem/{action}"
+        path = f"/api/AlarmSystem/PartitionStatusAll/7/42/{_CODE}/{DEFAULT_CLIENT_ID}/0/{sid}"
+        assert panel.paths.count(path) == 3
+        assert panel.writes == [
+            {
+                "DeviceId": 42,
+                "DeviceTypeId": 7,
+                "PanelCode": _CODE,
+                "Partition": 2,
+                "SessionId": sid,
+                "MobileClientId": DEFAULT_CLIENT_ID,
+                "Rep": 0,
+                **extra,
+            }
+        ]
+
+
+@_BOTH
+@pytest.mark.parametrize("bypass", [True, False])
+@_run
+async def test_verified_zone(monkeypatch: pytest.MonkeyPatch, transport: str, bypass: bool) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        before, after = {**_ZONE, "Bypassed": not bypass}, {**_ZONE, "Bypassed": bypass}
+        panel.replies["ZoneStatus"] = [[after, before], [before, after], [before, after]]
+        for _ in range(2):
+            assert await panel.invoke(
+                "set_zone_bypass_verified", zone=2, bypass=bypass
+            ) == ZoneStatus.from_json(after)
+        assert panel.calls == [
+            _CAPS,
+            "Open",
+            "ZoneStatus",
+            "ZoneBypass",
+            "ZoneStatus",
+            "Close",
+            _CAPS,
+            "Open",
+            "ZoneStatus",
+            "Close",
+        ]
+        sid = panel.paths[2].split("/")[-1]
+        assert (
+            panel.paths[2]
+            == panel.paths[4]
+            == f"/api/AlarmSystem/ZoneStatus/7/42/{_CODE}/2/{DEFAULT_CLIENT_ID}/0/{sid}"
+        )
+        assert panel.paths[8] != panel.paths[2]
+        assert panel.writes == [
+            {
+                "DeviceId": 42,
+                "DeviceTypeId": 7,
+                "PanelCode": _CODE,
+                "Partition": 2,
+                "SessionId": sid,
+                "MobileClientId": DEFAULT_CLIENT_ID,
+                "Rep": 0,
+                "ZoneId": 2,
+                "State": bypass,
+                **_ZEROS,
+            }
+        ]
+        assert panel.writes[0]["State"] is bypass
+
+
+@_BOTH
+@_run
+async def test_validate_before_open(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        for change in (
+            {"enabled": False},
+            {"is_rest": False},
+            {"is_rest": None},
+            {"partition_access": [PartitionAccess(partition=1, role=1)]},
+        ):
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(device=replace(_DEVICE, **change), mode="disarm")
+        for kwargs in (
+            {"mode": "panic"},
+            {"mode": "stay", "stay_id": True},
+            {"mode": "away", "stay_id": 2},
+            {"mode": "sleep", "code": "1/2"},
+        ):
+            with pytest.raises(ValueError):
+                await panel.invoke(**kwargs)
+        with pytest.raises(ValueError):
+            await panel.invoke("set_zone_bypass_verified", zone=1, bypass="false")
+        assert not panel.calls
+        for name, value in (
+            ("DeviceTypeId", 9),
+            ("Partitions", 1),
+            ("HasPanel", False),
+            ("RestApi", False),
+            ("PartitionAllStatus", False),
+            ("StayArm", False),
+            ("StayArms", 1),
+        ):
+            panel.replies[_CAPS] = [{**_CAP, name: value}]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(mode="stay", stay_id=2)
+        for name in ("ZoneStatus", "ZoneBypass", "Zones"):
+            panel.replies[_CAPS] = [{**_CAP, name: 0}]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke("set_zone_bypass_verified", zone=2, bypass=True)
+        for data in (
+            {**_CAP, "Succeeded": False},
+            {**_CAP, "AwayArm": "false"},
+            {**_CAP, "Partitions": True},
+        ):
+            panel.replies[_CAPS] = [data]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke(mode="away")
+        assert set(panel.calls) == {_CAPS}
+
+
+@_BOTH
+@_run
+async def test_preflight_no_write(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_READ] = [[_OFF, _AWAY]]
+        assert await panel.invoke(mode="away") == PartitionStatus.from_json(_AWAY)
+        assert await panel.invoke(mode="disarm") == PartitionStatus.from_json(_OFF)
+        for name in ("SleepArmed", "StayArmed1", "StayArmed2"):
+            panel.replies[_READ] = [[_OFF, {k: v for k, v in _OFF.items() if k != name}]]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke(mode="disarm")
+        for name in ("Alarmed", "ExitDelay", "ResetRequired", "StayArmed2"):
+            panel.replies[_READ] = [[_OFF, {**_OFF, name: True}]]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(mode="away")
+        for bad in (
+            [_OFF],
+            [_OFF, None],
+            {"Succeeded": False},
+            [_AWAY, {**_OFF, "AwayArmed": "false"}],
+        ):
+            panel.replies[_READ] = [bad]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke(mode="away")
+        assert not panel.writes
+        assert panel.calls.count("Open") == panel.calls.count("Close")
+
+
+@_BOTH
+@_run
+async def test_no_replay_or_secret_echo(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        for reply, error in (
+            ({"Succeeded": False, "Message": _CODE}, CommandRejectedError),
+            ({"Succeeded": 0}, CommandRejectedError),
+            ({"Succeeded": "false"}, CommandUnconfirmedError),
+            ({}, CommandUnconfirmedError),
+            (web.Response(text=_CODE), CommandUnconfirmedError),
+            (web.Response(status=401, text=_CODE), ArmMEAuthError),
+            (
+                web.Response(status=307, headers={"Location": "/api/AlarmSystem/Replay"}),
+                CommandUnconfirmedError,
+            ),
+            (web.Response(status=503, text=_CODE), CommandUnconfirmedError),
+        ):
+            panel.calls.clear()
+            panel.replies["AwayArm"] = [reply]
+            with pytest.raises(error) as raised:
+                await panel.invoke(mode="away")
+            assert _CODE not in "".join(traceback.format_exception(raised.value))
+            assert panel.calls == [_CAPS, "Open", _READ, "AwayArm", "Close"]
+
+
+@_BOTH
+@_run
+async def test_ack_is_not_proof(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        for state in (
+            _OFF,
+            {**_AWAY, "ExitDelay": True},
+            {**_AWAY, "ArmFail": True},
+            {**_AWAY, "SleepArmed": True},
+            {**_AWAY, "Alarmed": True},
+        ):
+            panel.calls.clear()
+            panel.replies[_READ] = [[_OFF, _OFF], *([_AWAY, state] for _ in range(3))]
+            with pytest.raises(CommandUnconfirmedError):
+                await panel.invoke(mode="away")
+            assert panel.calls == [_CAPS, "Open", _READ, "AwayArm", _READ, _READ, _READ, "Close"]
+        panel.replies[_READ] = [[_OFF, _AWAY], [_OFF, {"AwayArmed": False, "Alarmed": False}]]
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke(mode="disarm")
+        panel.replies["ZoneStatus"] = [[_ZONE, _ZONE], [_ZONE]]
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke("set_zone_bypass_verified", zone=2, bypass=True)
+        assert panel.calls.count("ZoneBypass") == panel.calls.count("Disarm") == 1
+
+
+@_BOTH
+@_run
+async def test_validate_session_and_target(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        if isinstance(panel.sdk, AsyncArmMEClient):
+            assert (await panel.sdk.get_device_capability(42)).stay_arms == 2
+        with pytest.raises(ValueError):
+            await panel.invoke(device=replace(_DEVICE, device_id=0), mode="away")
+        for reply, error in (
+            (web.Response(status=401), ArmMEAuthError),
+            ({"Succeeded": False}, ArmMERequestError),
+        ):
+            panel.replies["Open"] = [reply]
+            with pytest.raises(error):
+                await panel.invoke(mode="away")
+        assert panel.calls.count("Open") == 2
+        assert "Close" not in panel.calls and "Token" not in panel.calls
+        for row in ({"Partition": 1}, {"StayArmed3": None}, {"SleepArmed": None}):
+            panel.replies[_READ] = [[_OFF, {**_OFF, **row}]]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke(mode="away")
+        for zone in ({"ZoneId": 1}, {"Bypassed": "false"}):
+            panel.replies["ZoneStatus"] = [[_ZONE, {**_ZONE, **zone}]]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke("set_zone_bypass_verified", zone=2, bypass=True)
+        assert panel.calls.count("Close") == 5
+        assert not panel.writes
+
+
+@_BOTH
+@pytest.mark.parametrize("step", ["Open", "Close"])
+@_run
+async def test_uncertain_session_blocks_reopen(
+    monkeypatch: pytest.MonkeyPatch, transport: str, step: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[step] = [{"Succeeded": "true"}]
+        panel.replies[_READ] = [[_OFF, _OFF], [_OFF, _AWAY]]
+        with pytest.raises(PanelSessionError):
+            await panel.invoke(mode="away")
+        with pytest.raises(PanelSessionError):
+            await panel.invoke(mode="away")
+        with pytest.raises(PanelSessionError):
+            await panel.invoke("read_snapshot")
+        assert panel.calls.count("Open") == 1
+        assert panel.calls.count("Close") == panel.calls.count("AwayArm") == int(step == "Close")
+
+
+@_run
+async def test_cancellation_waits_for_command_before_close_and_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _server(monkeypatch, "async") as panel:
+        panel.block = "SleepArm"
+        task = asyncio.create_task(panel.invoke(mode="sleep"))
+        await asyncio.wait_for(panel.started.wait(), timeout=2)
+        task.cancel()
+        poll = asyncio.create_task(panel.invoke("read_snapshot"))
+        await asyncio.sleep(0)
+        assert panel.calls[-1] == "SleepArm"
+        panel.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await poll
+        assert panel.calls == [
+            _CAPS,
+            "Open",
+            _READ,
+            "SleepArm",
+            "Close",
+            "Open",
+            _READ,
+            "ZoneStatus",
+            "ComStatus",
+            "Close",
+        ]

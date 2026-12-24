@@ -211,7 +211,7 @@ class OperationResult:
     def from_json(data: dict[str, Any]) -> OperationResult:
         """Return an OperationResult parsed from an API payload."""
         return OperationResult(
-            succeeded=bool(data.get("Succeeded", False)),
+            succeeded=_panel_flag(data, "Succeeded"),
             message=str(data.get("Message", "")),
             custom_error_code=int(data.get("CustomErrorCode", 0)),
             model_errors=data.get("ModelErrors"),
@@ -274,51 +274,51 @@ class DeviceCapability:
         get_value = data.get
         serial_state_raw = get_value("SerialState")
         return DeviceCapability(
-            device_type_id=int(get_value("DeviceTypeId", 0)),
+            device_type_id=_optional_int(data, "DeviceTypeId") or 0,
             device_type_name=str(get_value("DeviceTypeName", "")),
-            com_type_id=int(get_value("ComTypeId", 0)),
+            com_type_id=_optional_int(data, "ComTypeId") or 0,
             com_type_name=str(get_value("ComTypeName", "")),
-            panel_type_id=int(get_value("PanelTypeId", 0)),
+            panel_type_id=_optional_int(data, "PanelTypeId") or 0,
             panel_type_name=str(get_value("PanelTypeName", "")),
             version_com=get_value("VersionCom"),
             version_panel=get_value("VersionPanel"),
-            partitions=int(get_value("Partitions", 0)),
-            zones=int(get_value("Zones", 0)),
-            users=int(get_value("Users", 0)),
-            stay_arms=int(get_value("StayArms", 0)),
-            com_inputs=int(get_value("ComInputs", 0)),
-            com_outputs=int(get_value("ComOutputs", 0)),
-            panel_outputs=int(get_value("PanelOutputs", 0)),
-            pin_required=bool(get_value("PinRequired", False)),
-            status_delay=int(get_value("StatusDelay", 0)),
+            partitions=_optional_int(data, "Partitions") or 0,
+            zones=_optional_int(data, "Zones") or 0,
+            users=_optional_int(data, "Users") or 0,
+            stay_arms=_optional_int(data, "StayArms") or 0,
+            com_inputs=_optional_int(data, "ComInputs") or 0,
+            com_outputs=_optional_int(data, "ComOutputs") or 0,
+            panel_outputs=_optional_int(data, "PanelOutputs") or 0,
+            pin_required=_optional_panel_flag(data, "PinRequired") is True,
+            status_delay=_optional_int(data, "StatusDelay") or 0,
             min_com_version=get_value("MinComVersion"),
-            wireless=bool(get_value("Wireless", False)),
-            always_available_enabled=bool(get_value("AlwaysAvailableEnabled", False)),
-            wireless_enabled=bool(get_value("WirelessEnabled", False)),
-            sigfox_enabled=bool(get_value("SigFoxEnabled", False)),
+            wireless=_optional_panel_flag(data, "Wireless") is True,
+            always_available_enabled=_optional_panel_flag(data, "AlwaysAvailableEnabled") is True,
+            wireless_enabled=_optional_panel_flag(data, "WirelessEnabled") is True,
+            sigfox_enabled=_optional_panel_flag(data, "SigFoxEnabled") is True,
             serial_protocol=get_value("SerialProtocol"),
             serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
-            serial_ready=get_value("SerialReady"),
-            is_serial=get_value("IsSerial"),
-            has_panel=get_value("HasPanel"),
-            rest_api=get_value("RestApi"),
-            partition_status=bool(get_value("PartitionStatus", False)),
-            partition_all_status=bool(get_value("PartitionAllStatus", False)),
-            panel_status=bool(get_value("PanelStatus", False)),
-            away_arm=bool(get_value("AwayArm", False)),
-            stay_arm=bool(get_value("StayArm", False)),
-            sleep_arm=bool(get_value("SleepArm", False)),
-            disarm=bool(get_value("Disarm", False)),
-            reset=bool(get_value("Reset", False)),
-            panic=bool(get_value("Panic", False)),
-            zone_status=bool(get_value("ZoneStatus", False)),
-            zone_partition_status=bool(get_value("ZonePartitionStatus", False)),
-            zone_bypass=bool(get_value("ZoneBypass", False)),
-            panel_output_status=bool(get_value("PanelOutputStatus", False)),
-            panel_output_set=bool(get_value("PanelOutputSet", False)),
-            com_status=bool(get_value("ComStatus", False)),
-            com_output_set=bool(get_value("ComOutputSet", False)),
-            is_premium=bool(get_value("IsPremium", False)),
+            serial_ready=_optional_panel_flag(data, "SerialReady"),
+            is_serial=_optional_panel_flag(data, "IsSerial"),
+            has_panel=_optional_panel_flag(data, "HasPanel"),
+            rest_api=_optional_panel_flag(data, "RestApi"),
+            partition_status=_optional_panel_flag(data, "PartitionStatus") is True,
+            partition_all_status=_optional_panel_flag(data, "PartitionAllStatus") is True,
+            panel_status=_optional_panel_flag(data, "PanelStatus") is True,
+            away_arm=_optional_panel_flag(data, "AwayArm") is True,
+            stay_arm=_optional_panel_flag(data, "StayArm") is True,
+            sleep_arm=_optional_panel_flag(data, "SleepArm") is True,
+            disarm=_optional_panel_flag(data, "Disarm") is True,
+            reset=_optional_panel_flag(data, "Reset") is True,
+            panic=_optional_panel_flag(data, "Panic") is True,
+            zone_status=_optional_panel_flag(data, "ZoneStatus") is True,
+            zone_partition_status=_optional_panel_flag(data, "ZonePartitionStatus") is True,
+            zone_bypass=_optional_panel_flag(data, "ZoneBypass") is True,
+            panel_output_status=_optional_panel_flag(data, "PanelOutputStatus") is True,
+            panel_output_set=_optional_panel_flag(data, "PanelOutputSet") is True,
+            com_status=_optional_panel_flag(data, "ComStatus") is True,
+            com_output_set=_optional_panel_flag(data, "ComOutputSet") is True,
+            is_premium=_optional_panel_flag(data, "IsPremium") is True,
         )
 
 
@@ -402,7 +402,7 @@ class DeviceProperties:
             com_type_id=int(data.get("ComTypeId", 0)),
             panel_type_id=int(data.get("PanelTypeId", 0)),
             panel_type_name=str(data.get("PanelTypeName", "")),
-            enabled=bool(data.get("Enabled", False)),
+            enabled=_optional_panel_flag(data, "Enabled") is True,
             names=DeviceConfigNames.from_json_string(data.get("DeviceConfig")),
             partition_access=data.get("PartitionAccess") or [],
             network=int(network_raw) if network_raw is not None else None,
@@ -511,7 +511,7 @@ class PingResult:
         return PingResult(
             host=int(data.get("Host", 0)),
             sim=int(data.get("Sim", 0)),
-            succeeded=bool(data.get("Succeeded", False)),
+            succeeded=_panel_flag(data, "Succeeded", default=False),
             message=data.get("Message"),
             custom_error_code=int(data.get("CustomErrorCode", 0)),
             model_errors=data.get("ModelErrors"),
@@ -574,8 +574,8 @@ class ComSettingStatus:
         """Return a ComSettingStatus parsed from an API payload."""
         return ComSettingStatus(
             setting=int(data.get("Setting", 0)),
-            is_available=bool(data.get("IsAvailable", False)),
-            status=bool(data.get("Status", False)),
+            is_available=_optional_panel_flag(data, "IsAvailable") is True,
+            status=_optional_panel_flag(data, "Status") is True,
             setting_name=str(data.get("SettingName", "")),
         )
 
@@ -597,6 +597,10 @@ class PartitionStatus:
     burglar_alarmed: bool | None = None
     medical_alarmed: bool | None = None
     other_alarmed: bool | None = None
+    battery_failure: bool | None = None
+    arm_failed: bool | None = None
+    reset_required: bool | None = None
+    exit_delay: bool | None = None
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> PartitionStatus:
@@ -618,6 +622,10 @@ class PartitionStatus:
             burglar_alarmed=_optional_panel_flag(data, "BurglarAlarmed"),
             medical_alarmed=_optional_panel_flag(data, "MedicalAlarmed"),
             other_alarmed=_optional_panel_flag(data, "OtherAlarmed"),
+            battery_failure=_optional_panel_flag(data, "BattFail"),
+            arm_failed=_optional_panel_flag(data, "ArmFail"),
+            reset_required=_optional_panel_flag(data, "ResetRequired"),
+            exit_delay=_optional_panel_flag(data, "ExitDelay"),
         )
 
 
@@ -635,7 +643,7 @@ class ApiFailure:
     def from_json(data: dict[str, Any]) -> ApiFailure:
         """Return an ApiFailure parsed from an API payload."""
         return ApiFailure(
-            succeeded=bool(data.get("Succeeded", False)),
+            succeeded=_panel_flag(data, "Succeeded", default=False),
             apn_error_code=(
                 int(data["ApnErrorCode"]) if data.get("ApnErrorCode") is not None else None
             ),
@@ -661,6 +669,7 @@ class ZoneStatus:
     supervision_fault: bool | None = None
     auto_bypassed: bool | None = None
     manual_bypassed: bool | None = None
+    battery_low: bool | None = None
     status: int | None = None
 
     @staticmethod
@@ -676,6 +685,7 @@ class ZoneStatus:
             supervision_fault=_optional_panel_flag(data, "SupervisionFault"),
             auto_bypassed=_optional_panel_flag(data, "AutoBypassed"),
             manual_bypassed=_optional_panel_flag(data, "ManualBypassed"),
+            battery_low=_optional_panel_flag(data, "BattLow"),
             status=_optional_int(data, "Status"),
         )
 

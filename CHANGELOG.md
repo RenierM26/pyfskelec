@@ -6,6 +6,12 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Added
 
+- Verified HTTPS controls for away, stay profiles, sleep, disarm and
+  single-zone bypass on both clients. The async client also exposes
+  `get_device_capability()`. Verified controls check support, skip redundant
+  writes, and require a fresh matching status and confirmed cleanup.
+- Optional HTTPS partition battery failure, arming failure, exit delay and
+  reset-required flags, plus per-zone low battery.
 - The optional `async` extra adds `AsyncArmMEClient` for coordinator-driven
   HTTPS polling with a borrowed aiohttp session. Snapshots include SIM
   signals and optional, separately timed communicator data. Unconfirmed
@@ -25,6 +31,11 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Changed
 
+- Validate capability and acknowledgement flags instead of using Python
+  truthiness. Malformed values such as `"false"` no longer indicate support
+  or success. The low-level bypass API requires a boolean, not a truthy
+  string. PIN-bearing panel requests reject redirects and panel writes
+  are not replayed on HTTP 401.
 - `DeviceSummary.is_rest` is now `None` when `IsRest` is absent, null or not
   a boolean. Only explicit `False` qualifies for ArmME MQTT. Discovery treats
   missing or null `Enabled` as disabled and validates other values as booleans

@@ -57,12 +57,43 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
   access until the previous session is confirmed closed or expired. Do
   not recreate clients on each retry. For ordinary read failures, raise
   `UpdateFailed` and apply backoff in the coordinator's retry policy. Never retry a rejected panel code in a tight loop.
-- The async API monitors only. Serialize any separate control path with
-  polling using a common integration lock. Never reuse a closed session ID.
-  On unload, await cancellation and cleanup before discarding the client.
+- Use the same client for [verified controls](api-reference.md#verified-https-controls)
+  and polling. Its lock prevents a poll from opening a session during a
+  command. On unload, await cleanup before discarding the client. Never
+  retry an uncertain command automatically or reuse a closed session ID.
+- Map `sleep_armed` and all `additional_stay_armed` profiles, not just away
+  and stay 1. Treat incomplete or conflicting modes as unknown, not disarmed.
+  `exit_delay` is a boolean; it does not supply remaining seconds.
 
 See the [async API reference](api-reference.md#async-https-monitoring) for
 timeouts, token refresh and recovery.
+
+## Command handling
+
+Expose only supported operations from `await client.get_device_capability(device.device_id)`.
+Handle service calls separately from coordinator updates. For example, after
+an explicit user request to arm a supported stay profile:
+
+```python
+from pyfskelec import CommandUnconfirmedError
+
+
+async def async_arm_stay(client, device, panel_code, partition, profile, coordinator):
+    try:
+        status = await client.set_partition_mode(
+            device, panel_code, mode="stay", partition=partition, stay_id=profile
+        )
+    except CommandUnconfirmedError:
+        # The command may have worked. Read state; do not send it again.
+        await coordinator.async_request_refresh()
+        raise
+    await coordinator.async_request_refresh()
+    return status
+```
+
+A `PanelSessionError` takes precedence over a command result: suspend access
+as described above. These examples describe SDK usage; they do not change
+the installed integration.
 
 ## Existing synchronous integrations
 

@@ -1,4 +1,4 @@
-"""Optional native aiohttp client for coordinator-driven ArmME monitoring."""
+"""Optional native aiohttp client for ArmME monitoring and verified controls."""
 
 from __future__ import annotations
 
@@ -12,13 +12,26 @@ import math
 from time import monotonic
 from typing import Any, TypeVar
 
+from ._controls import (
+    READ_DELAYS,
+    PartitionCommand,
+    PartitionMode,
+    ZoneCommand,
+    check_acknowledgement,
+    check_capability,
+    command_payload,
+    status_path,
+    validate_target,
+)
 from .client import (
+    _CAPABILITY,
     _CLOSE_CONNECTION,
     _COM_STATUS,
     _OPEN_CONNECTION,
     _PARTITION_STATUS,
     _REALTIME_PROPERTIES,
     _ZONE_STATUS,
+    _parse_capability,
     _parse_devices,
     _parse_panel_object,
     _parse_panel_status,
@@ -33,10 +46,17 @@ from .const import (
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
 )
-from .exceptions import ArmMEAuthError, ArmMEError, ArmMERequestError
+from .exceptions import (
+    ArmMEAuthError,
+    ArmMEError,
+    ArmMERequestError,
+    CommandUnconfirmedError,
+    PanelSessionError,
+)
 from .models import (
     ApiFailure,
     ComStatus,
+    DeviceCapability,
     DeviceOpenInfo,
     DeviceProperties,
     DeviceRealtimeProperties,
@@ -57,10 +77,6 @@ __all__ = ["AsyncArmMEClient", "MonitoringSnapshot", "PanelSessionError"]
 _T = TypeVar("_T")
 
 
-class PanelSessionError(ArmMERequestError):
-    """An uncertain open or close prevents further opens for this device."""
-
-
 @dataclass(frozen=True)
 class MonitoringSnapshot:
     """Compare reported values, not session IDs or the time of each poll."""
@@ -76,7 +92,7 @@ class MonitoringSnapshot:
 
 
 async def _settle(task: asyncio.Task[_T]) -> _T:
-    """Do not abandon a dispatched open/close or release its lock on cancellation."""
+    """Settle a dispatched panel POST before releasing the session on cancellation."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -227,6 +243,16 @@ class AsyncArmMEClient:
         """Select a configured panel during coordinator setup."""
         return next((d for d in await self.list_devices() if d.device_id == device_id), None)
 
+    async def _capability(self, device_id: int) -> DeviceCapability:
+        data = await self._get(f"{_CAPABILITY}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
+        return _parse_capability(data)
+
+    async def get_device_capability(self, device_id: int) -> DeviceCapability:
+        """Read the advertised operations and limits for one panel."""
+        async with self._lock:
+            await self._ensure_token()
+            return await self._capability(device_id)
+
     async def get_device_properties(self, device_id: int) -> DeviceProperties:
         """Read configuration and zone names without opening the panel."""
         endpoint = "/api/AlarmPanelConfig/GetDeviceProperties"
@@ -331,6 +357,75 @@ class AsyncArmMEClient:
             # No stale values on a failed refresh. Never suppress auth failures.
             return None, False
         return result, False
+
+    async def set_partition_mode(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        mode: PartitionMode,
+        partition: int = 1,
+        stay_id: int = 1,
+    ) -> PartitionStatus:
+        """Set away, stay, sleep or disarm and return the confirmed partition state."""
+        result = await self._control(device, panel_code, PartitionCommand(partition, mode, stay_id))
+        assert isinstance(result, PartitionStatus)
+        return result
+
+    async def set_zone_bypass_verified(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        zone: int,
+        bypass: bool,
+        partition: int = 1,
+    ) -> ZoneStatus:
+        """Set or remove one bypass and return the confirmed zone state."""
+        result = await self._control(device, panel_code, ZoneCommand(partition, zone, bypass))
+        assert isinstance(result, ZoneStatus)
+        return result
+
+    async def _send_command(self, endpoint: str, payload: dict[str, object]) -> None:
+        try:
+            status, data = await self._send("POST", endpoint, payload=payload)
+        except ArmMERequestError:
+            raise CommandUnconfirmedError("Command acknowledgement unavailable") from None
+        if status == 401:
+            raise ArmMEAuthError("ArmME rejected the command credentials")
+        if status != 200:
+            raise CommandUnconfirmedError(f"Command not confirmed: HTTP {status}")
+        check_acknowledgement(data)
+
+    async def _control(
+        self, device: DeviceSummary, code: str, command: PartitionCommand | ZoneCommand
+    ) -> PartitionStatus | ZoneStatus:
+        validate_target(device, code, command.partition)
+        async with self._lock:
+            if device.device_id in self._uncertain:
+                raise PanelSessionError("Previous panel session unconfirmed; refusing to reopen")
+            await self._ensure_token()
+            cap = await self._capability(device.device_id)
+            check_capability(command, device, cap)
+            async with self._panel(device, code):
+                sid = new_session_id()
+                path = status_path(command, device, code, DEFAULT_CLIENT_ID, sid)
+                current = command.observe(await self._get(path), cap, before_write=True)
+                if current is not None:
+                    return current
+                payload = command_payload(command, device, code, DEFAULT_CLIENT_ID, sid)
+                # Cancellation must not let Close overtake an in-flight command.
+                await _settle(asyncio.create_task(self._send_command(command.endpoint, payload)))
+                for delay in READ_DELAYS:
+                    if delay:
+                        await asyncio.sleep(delay)
+                    try:
+                        state = command.observe(await self._get(path), cap)
+                    except ArmMERequestError:
+                        break
+                    if state is not None:
+                        return state
+                raise CommandUnconfirmedError("Requested state not confirmed")
 
     async def read_snapshot(
         self, device: DeviceSummary, panel_code: str, *, partition: int = 1
