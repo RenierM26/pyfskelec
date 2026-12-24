@@ -395,11 +395,25 @@ class ArmMEClient:
     # ---------- Domain: devices & config ----------
 
     def list_devices(self) -> list[DeviceSummary]:
-        """GET /api/mydevices/list/{client_id} and parse the results."""
-        data = self.get_json(f"/api/mydevices/list/{self.client_id}")
+        """List devices or raise if the response cannot be parsed."""
+        try:
+            data = self.get_json(f"/api/mydevices/list/{self.client_id}")
+        except requests.exceptions.JSONDecodeError:
+            data = None
         if not isinstance(data, list):
-            raise ArmMERequestError(f"Unexpected device list payload: {data!r}")
-        return [DeviceSummary.from_json(item) for item in data]
+            raise ArmMERequestError("Unexpected device list payload: expected a JSON array")
+
+        devices = []
+        for row, item in enumerate(data, start=1):
+            if isinstance(item, dict):
+                try:
+                    devices.append(DeviceSummary.from_json(item))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    continue
+            raise ArmMERequestError(f"Unexpected device list payload: invalid device at row {row}")
+        return devices
 
     def _find_device(self, predicate: Any) -> DeviceSummary | None:
         for device in self.list_devices():

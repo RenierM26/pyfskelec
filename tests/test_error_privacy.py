@@ -202,6 +202,27 @@ def test_panel_operation_failure_redacts_nested_diagnostics(
     assert result.model_errors == {"PanelCode": ["Rejected [redacted]"], "Other": ["Preserve me"]}
 
 
+@pytest.mark.parametrize(
+    "body",
+    ["not JSON: fixture-private-device", '{"Name":"fixture-private-device"}'],
+    ids=["invalid-json", "not-a-list"],
+)
+def test_malformed_device_list_does_not_echo_private_details(
+    authenticated_client: tuple[ArmMEClient, Mock], body: str
+) -> None:
+    client, send = authenticated_client
+    send.side_effect = [_response(200, body)]
+
+    with pytest.raises(ArmMERequestError, match="Unexpected device list payload") as exc:
+        client.list_devices()
+
+    assert "fixture-private-device" not in "".join(traceback.format_exception(exc.value))
+    assert exc.value.__context__ is None
+    send.assert_called_once_with(
+        "GET", "https://example.invalid/api/mydevices/list/test-client", timeout=client.timeout
+    )
+
+
 def test_http_errors_without_panel_codes_keep_vendor_details(
     authenticated_client: tuple[ArmMEClient, Mock],
 ) -> None:

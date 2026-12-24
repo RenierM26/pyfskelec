@@ -25,6 +25,14 @@ An authenticated request refreshes an expiring token when a refresh token is
 available. A 401 can trigger one refresh and retry. Keep token bundles,
 including their `.raw` dictionaries, out of logs.
 
+A valid device list can be empty. Each row must be an object, and its
+`PartitionAccess` must be an array of objects, `null`, or omitted. If a
+successful discovery response cannot be parsed, `list_devices()` raises an
+`ArmMERequestError` without including response contents. A bad device row is
+reported by its one-based position; no partial list is returned. Both lookup
+methods propagate this error and return `None` only for a valid list with no
+matching device.
+
 ## Sessions and reads
 
 Use `with client.panel_session(device, panel_code) as (session_id, open_info):`

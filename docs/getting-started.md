@@ -20,7 +20,11 @@ in a separate virtual environment.
 
 Start with the [README quick start](../README.md#library-usage). Use
 `list_devices()` to find the device, or `get_device_by_serial()` if you
-already know its serial number. Discovery does not require a panel code.
+already know its serial number. Discovery does not require a panel code. A
+valid device list can be empty; a malformed discovery response raises
+`ArmMERequestError` rather than looking like a missing device. See the
+[discovery reference](api-reference.md#authentication-and-discovery).
+
 For current signal and connection details, pass `device.device_id` to
 [`get_device_realtime_properties()`](api-reference.md#devicerealtimeproperties)
 after logging in. That read does not open a panel session.

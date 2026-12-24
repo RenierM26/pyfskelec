@@ -117,9 +117,12 @@ class DeviceSummary:
     @staticmethod
     def from_json(data: dict[str, Any]) -> DeviceSummary:
         """Return a DeviceSummary parsed from an API payload."""
-        partition_access = [
-            PartitionAccess.from_json(item) for item in (data.get("PartitionAccess") or [])
-        ]
+        access = data.get("PartitionAccess")
+        if access is None:
+            access = []
+        if not isinstance(access, list) or any(not isinstance(item, dict) for item in access):
+            raise ValueError("Invalid PartitionAccess: expected a list of objects")
+        partition_access = [PartitionAccess.from_json(item) for item in access]
         return DeviceSummary(
             name=str(data.get("Name", "")),
             device_id=int(data.get("DeviceId", 0)),
