@@ -18,7 +18,7 @@ python -m pytest
 python -m pip check
 python -m ruff check .
 python -m ruff format --check .
-codespell pyfskelec tests docs setup.py README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
+codespell pyfskelec tests scripts docs setup.py README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
 python -m mypy .
 python -m pyright pyfskelec
 python -m pip_audit --progress-spinner off --skip-editable
@@ -37,6 +37,21 @@ python -m pip install build twine
 python -m build
 python -m twine check --strict dist/*
 ```
+
+## Check release artifacts locally
+
+CI and the release workflow use the same Python 3.14 build, strict Twine
+check, and installed-wheel smoke test. The release workflow also requires
+the GitHub tag to match the version in both distributions exactly.
+
+After building into a clean `dist/` directory, you can check a proposed
+tag locally (replace `0.1.4` with the version you built):
+
+```bash
+python scripts/check_release.py dist --tag 0.1.4
+```
+
+This only reads local files. It does not create a tag or publish anything.
 
 ## Report a bug
 

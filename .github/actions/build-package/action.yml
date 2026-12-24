@@ -1,0 +1,30 @@
+name: Build and verify package
+description: Build the wheel and source archive and verify the installed wheel
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.14"
+
+    - name: Build distributions
+      shell: bash
+      run: |
+        python -m pip install build twine
+        python -m build
+
+    - name: Check distribution metadata and README
+      shell: bash
+      run: python -m twine check --strict dist/*.whl dist/*.tar.gz
+
+    - name: Smoke test the installed wheel
+      working-directory: ${{ runner.temp }}
+      shell: bash
+      run: |
+        smoke_env="$(mktemp -d)"
+        python -m venv "$smoke_env"
+        "$smoke_env/bin/python" -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+        "$smoke_env/bin/python" -m pip check
+        "$smoke_env/bin/python" -I -m pyfskelec --help
+        "$smoke_env/bin/pyfskelec" --help
