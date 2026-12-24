@@ -4,6 +4,12 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Honor ArmME's panel-wide `Partition: -1` access marker for verified
+  HTTPS zone bypass and partition controls on both clients. Use
+  `DeviceSummary.has_partition_access()` to check the same scope before
+  offering controls. Reject malformed partition numbers rather than
+  coercing them into valid assignments.
+
 ## [0.3.1](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.1) — 2026-12-24
 
 - Reject inconsistent `ZoneId` positions and unconfirmed zone rows on

@@ -40,9 +40,7 @@ def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
         raise ValueError("panel_code must be a string of digits")
     if device.enabled is not True or device.is_rest is not True:
         raise CommandRejectedError("Controls require an enabled HTTPS device")
-    if device.partition_access and not any(
-        entry.partition == partition for entry in device.partition_access
-    ):
+    if not device.has_partition_access(partition):
         raise CommandRejectedError("Partition is not in the account's access list")
 
 
