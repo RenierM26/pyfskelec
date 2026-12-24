@@ -33,18 +33,16 @@ Do not include device IDs or serial numbers when sharing output.
 
 ## Read one panel snapshot
 
-This example uses an existing authorized panel, reads partition 1, and requests
-connection cleanup even if a read fails. It does not change alarm settings.
+This example reads all partitions, the zones for partition 1, and communicator
+status in one HTTPS panel session. It closes the session before returning a
+snapshot and does not change alarm settings.
 
 ```python
 from getpass import getpass
-import logging
 
 import requests
 
-from pyfskelec import ApiFailure, ArmMEClient
-
-logger = logging.getLogger(__name__)
+from pyfskelec import ArmMEClient
 
 with requests.Session() as session:
     client = ArmMEClient(session=session)
@@ -54,33 +52,117 @@ with requests.Session() as session:
         raise SystemExit("No authorized device matches that serial.")
 
     panel_code = getpass("Panel code: ")
-    with client.panel_session(device, panel_code) as (session_id, _):
-        partitions = client.partition_status_all(
-            device.device_type_id, device.device_id, panel_code, session_id=session_id
-        )
-        if isinstance(partitions, ApiFailure):
-            logger.warning("Partition status is unavailable.")
-        else:
-            for number, status in enumerate(partitions, start=1):
-                print(f"Partition {number}: away armed={status.away_armed}")
-
-        zones = client.zone_status(
-            device.device_type_id, device.device_id, panel_code, partition=1, session_id=session_id
-        )
-        if isinstance(zones, ApiFailure):
-            logger.warning("Zone status is unavailable.")
-        else:
-            print(f"Received {len(zones)} zone status rows.")
-
-        comm = client.get_com_status(
-            device.device_type_id, device.device_id, panel_code, session_id=session_id
-        )
-        print(f"Communicator voltage: {comm.system_voltage}")
+    snapshot = client.read_snapshot(device, panel_code, partition=1)
+    for number, status in enumerate(snapshot.partitions, start=1):
+        print(f"Partition {number}: away armed={status.away_armed}")
+    print(f"Received {len(snapshot.zones)} zone status rows.")
+    print(f"Communicator voltage: {snapshot.communicator.system_voltage}")
 ```
 
-See the [status model reference](api-reference.md#status-models) for optional
-fields and what missing data means. Use the [error reference](api-reference.md#errors)
-to distinguish credential rejection, an unavailable reading, and an invalid response.
+A failed read raises an SDK error instead of returning partial state. See the
+[status models](api-reference.md#status-models) and [error reference](api-reference.md#errors).
+
+## Watch for state changes
+
+Inside that HTTP session, use the same authenticated client and selected panel:
+
+```python
+for update in client.watch_panel(device, panel_code, partition=1):
+    snapshot = update.snapshot
+    if snapshot is None:
+        print("Panel unavailable.")
+        continue
+    active = sum(zone.is_active for zone in snapshot.zones)
+    print(f"Panel available: {active} active zones in partition {snapshot.partition}.")
+```
+
+The watcher polls every 60 seconds by default. It emits the first state,
+changes, unavailability, and recovery. Each sample opens and closes its own
+panel session. Avoid running multiple pollers against the same panel. In a
+worker thread, pass a threading event as the stop signal.
+
+This is **HTTPS polling, not vendor MQTT or an alarm event log**. Short-lived
+transitions between samples can be missed. See the
+[watcher reference](api-reference.md#snapshots-and-watching) for retry behavior.
+
+## Watch an ArmME MQTT panel
+
+Use this experimental watcher **only** for an enabled device that discovery
+explicitly reports as `IsRest: false`. Use [HTTPS polling](#watch-for-state-changes)
+for REST devices. Installing the extra does not enable MQTT on a panel.
+
+From the source checkout:
+
+```bash
+python -m pip install '.[mqtt]'
+```
+
+The SDK handles the ArmME broker, topics and message decoding. It uses the
+account email and password for MQTT, **not** the HTTPS access token. The
+panel code is sent over the verified connection to open the panel session
+and renew it every 170 seconds. Pass `panel_code=None` instead to watch only
+the communicator without sending a panel code.
+
+```python
+from contextlib import closing
+from getpass import getpass
+
+import requests
+
+from pyfskelec import ArmMEClient
+from pyfskelec.mqtt import watch_armme_panel
+
+email = input("Account email: ")
+password = getpass("Account password: ")
+with requests.Session() as session:
+    client = ArmMEClient(session=session)
+    client.login_password(email, password)
+    device = client.get_device_by_serial(input("Panel serial: "))
+
+if device is None or not device.enabled or device.is_rest is not False:
+    raise SystemExit("No eligible ArmME MQTT device found.")
+
+with closing(
+    watch_armme_panel(device, email=email, password=password, panel_code=getpass("Panel code: "))
+) as updates:
+    for update in updates:
+        state = update.snapshot
+        if state is None:
+            print("MQTT disconnected.")
+            break
+        print(f"Reported so far: {len(state.partitions)} partitions, {len(state.zones)} zones.")
+```
+
+Unlike an HTTPS snapshot, an MQTT update can contain **only some** of the
+partitions or zones. A missing entry is unknown, not disarmed or inactive.
+Keep reading promptly to service the connection, and do not log login data,
+panel codes, topics or payloads. See the [ArmME MQTT reference](api-reference.md#armme-mqtt)
+for retry and error behavior and what has been tested.
+
+## Watch a provisioned MQTT feed
+
+If you have a separate MQTT 3.1.1 status feed, use the same optional
+`mqtt` extra with `watch_mqtt_panel()`. Supply that broker's address, TLS
+trust, subscription access to exact topics, and a decoder for its payload.
+Do not use ArmME account credentials with a third-party broker.
+
+```python
+from contextlib import closing
+
+from pyfskelec.mqtt import MqttBroker, watch_mqtt_panel
+
+from my_panel_adapter import decode_panel_state  # Your feed's adapter.
+
+broker = MqttBroker("broker.example.com")
+with closing(
+    watch_mqtt_panel(broker, ("example/site/panel/state",), decode_panel_state, device_id=42)
+) as updates:
+    for update in updates:
+        print("Got a panel state." if update.available else "MQTT feed disconnected.")
+```
+
+The broker and topic above are examples, not FSK endpoints. See the
+[MQTT reference](api-reference.md#mqtt-status-feeds) for TLS and retry behavior.
 
 ## Command-line helper
 

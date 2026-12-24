@@ -1,0 +1,279 @@
+"""Exercise the read-only watcher with a real client and canned HTTP replies."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from io import BytesIO
+import json
+from threading import Event
+import traceback
+from unittest.mock import Mock
+from urllib.parse import urlsplit
+
+import pytest
+import requests
+
+from pyfskelec import ArmMEAuthError, ArmMEClient, ArmMERequestError, DeviceSummary
+
+_DEVICE = DeviceSummary.from_json({"DeviceId": 2, "DeviceTypeId": 1})
+_CODE = "fixture-panel-code"
+_VOLTAGE = 12.7
+_OPEN = "/api/DeviceConnection/Open"
+_CLOSE = "/api/DeviceConnection/Close"
+_PARTITIONS = "/api/AlarmSystem/PartitionStatusAll/"
+_ZONES = "/api/AlarmSystem/ZoneStatus/"
+_COMM = "/api/AlarmSystem/ComStatus/"
+
+
+class _StopAfterWaits(Event):
+    """Record the delay without sleeping and stop the iterator at the limit."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__()
+        self.count = count
+        self.delays: list[float | None] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.delays.append(timeout)
+        if len(self.delays) >= self.count:
+            self.set()
+        return self.is_set()
+
+
+def _response(payload: object) -> requests.Response:
+    response = requests.Response()
+    response.status_code = 200
+    response.encoding = "utf-8"
+    response.raw = BytesIO(json.dumps(payload).encode())
+    return response
+
+
+def _sample(*, active: bool = False) -> list[requests.Response]:
+    return [
+        _response({"Succeeded": True}),
+        _response([{"AwayArmed": False, "Alarmed": True}]),
+        _response([{"IsActive": active, "Bypassed": False}]),
+        _response({"Inputs": [True], "Outputs": [False], "SystemVoltage": _VOLTAGE}),
+        _response({"Succeeded": True}),
+    ]
+
+
+@pytest.fixture
+def authorized(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ArmMEClient, Mock]]:
+    """Intercept all requests, including login, before any network I/O."""
+    with requests.Session() as session:
+        request = Mock(side_effect=[_response({"access_token": "fixture-token"})])
+        monkeypatch.setattr(session, "request", request)
+        client = ArmMEClient(
+            base_url="https://example.invalid",
+            client_id="fixture",
+            client_secret="unused",
+            session=session,
+        )
+        client.login_password("fixture-user", "unused")
+        request.reset_mock()
+        yield client, request
+
+
+def _calls(request: Mock) -> list[tuple[str, str]]:
+    return [(call.args[0], urlsplit(call.args[1]).path) for call in request.call_args_list]
+
+
+def test_read_snapshot_uses_one_session_for_ordered_complete_status(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = _sample(active=True)
+
+    snapshot = client.read_snapshot(_DEVICE, _CODE, partition=2)
+
+    assert (snapshot.device_id, snapshot.partition) == (2, 2)
+    assert snapshot.partitions[0].alarmed
+    assert isinstance(snapshot.partitions, tuple)
+    assert snapshot.zones[0].is_active
+    assert isinstance(snapshot.zones, tuple)
+    assert snapshot.communicator.system_voltage == _VOLTAGE
+    calls = _calls(request)
+    session_id = calls[1][1].rsplit("/", 1)[1]
+    assert session_id
+    assert calls == [
+        ("POST", _OPEN),
+        ("GET", f"{_PARTITIONS}1/2/{_CODE}/fixture/0/{session_id}"),
+        ("GET", f"{_ZONES}1/2/{_CODE}/2/fixture/0/{session_id}"),
+        ("GET", f"{_COMM}1/2/fixture/0/{session_id}"),
+        ("POST", _CLOSE),
+    ]
+
+
+@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["partitions", "zones", "communicator"])
+def test_read_snapshot_rejects_failed_sections_and_closes(
+    authorized: tuple[ArmMEClient, Mock], failed_read: int
+) -> None:
+    client, request = authorized
+    responses = _sample()
+    request.side_effect = [
+        *responses[:failed_read],
+        _response({"Succeeded": False, "Message": _CODE}),
+        responses[-1],
+    ]
+
+    with pytest.raises(ArmMERequestError) as exc:
+        client.read_snapshot(_DEVICE, _CODE)
+
+    assert _CODE not in "".join(traceback.format_exception(exc.value))
+    assert request.call_count == failed_read + 2
+    assert _calls(request)[-1] == ("POST", _CLOSE)
+
+
+def test_watch_deduplicates_state_and_unavailability_then_reports_recovery(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    failed = [
+        _response({"Succeeded": True}),
+        _response({"Succeeded": False}),
+        _response({"Succeeded": True}),
+    ]
+    request.side_effect = [
+        *_sample(),
+        *_sample(),
+        *_sample(active=True),
+        *failed,
+        *[
+            _response({"Succeeded": True}),
+            requests.Timeout("fixture-only timeout"),
+            _response({"Succeeded": True}),
+        ],
+        *[
+            _response({"Succeeded": True}),
+            _response([None]),
+            _response({"Succeeded": True}),
+        ],
+        *_sample(active=True),
+        *_sample(active=True),
+    ]
+    stop = _StopAfterWaits(8)
+
+    updates = list(client.watch_panel(_DEVICE, _CODE, interval=2, max_backoff=5, stop_event=stop))
+
+    assert [update.available for update in updates] == [True, True, False, True]
+    assert updates[0].snapshot is not None
+    assert updates[1].snapshot is not None
+    assert not updates[0].snapshot.zones[0].is_active
+    assert updates[1].snapshot.zones[0].is_active
+    assert updates[2].snapshot is None
+    assert updates[3].snapshot == updates[1].snapshot
+    assert stop.delays == [2, 2, 2, 2, 4, 5, 2, 2]
+    assert _calls(request).count(("POST", _OPEN)) == 8
+    assert _calls(request).count(("POST", _CLOSE)) == 8
+
+
+def test_watch_reports_unavailable_before_the_first_good_sample(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        _response({"Succeeded": True}),
+        _response({"Succeeded": False}),
+        _response({"Succeeded": True}),
+        *_sample(),
+    ]
+    updates = list(client.watch_panel(_DEVICE, _CODE, stop_event=_StopAfterWaits(2)))
+
+    assert [update.available for update in updates] == [False, True]
+    assert updates[0].snapshot is None
+
+
+def test_watch_does_not_share_mutable_sample_data_with_its_comparison_state(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [*_sample(), *_sample()]
+    watcher = client.watch_panel(_DEVICE, _CODE, stop_event=_StopAfterWaits(2))
+
+    first = next(watcher)
+    assert first.snapshot is not None
+    first.snapshot.communicator.inputs.append(False)
+
+    assert list(watcher) == []
+
+
+@pytest.mark.parametrize("fail_read", [False, True])
+def test_watch_propagates_unconfirmed_close_without_a_retry(
+    authorized: tuple[ArmMEClient, Mock], fail_read: bool
+) -> None:
+    client, request = authorized
+    rejected_close = _response({"Succeeded": False, "Message": _CODE})
+    request.side_effect = (
+        [_response({"Succeeded": True}), _response({"Succeeded": False}), rejected_close]
+        if fail_read
+        else [*_sample()[:-1], rejected_close]
+    )
+    stop = _StopAfterWaits(2)
+
+    with pytest.raises(ArmMERequestError, match=r"Close.*not confirmed") as exc:
+        next(client.watch_panel(_DEVICE, _CODE, stop_event=stop))
+
+    assert _CODE not in "".join(traceback.format_exception(exc.value))
+    assert _calls(request).count(("POST", _OPEN)) == 1
+    assert _calls(request)[-1] == ("POST", _CLOSE)
+    assert stop.delays == []
+
+
+def test_watch_does_not_repeat_an_unconfirmed_open(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [_response({"Succeeded": False})]
+
+    with pytest.raises(ArmMERequestError, match=r"Open.*not confirmed"):
+        next(client.watch_panel(_DEVICE, _CODE))
+
+    assert _calls(request) == [("POST", _OPEN)]
+
+
+def test_watch_surfaces_auth_error_without_a_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    with requests.Session() as session:
+        request = Mock(side_effect=AssertionError("Unexpected HTTP request"))
+        monkeypatch.setattr(session, "request", request)
+        client = ArmMEClient(session=session)
+
+        with pytest.raises(ArmMEAuthError, match="Not authenticated"):
+            next(client.watch_panel(_DEVICE, _CODE))
+
+        request.assert_not_called()
+
+
+def test_watch_respects_early_stop(authorized: tuple[ArmMEClient, Mock]) -> None:
+    client, request = authorized
+    stop = Event()
+    stop.set()
+
+    assert list(client.watch_panel(_DEVICE, _CODE, stop_event=stop)) == []
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("interval", "max_backoff"),
+    [(0, 60), (-1, 60), (10, 5), (float("nan"), 60), (5, float("inf"))],
+)
+def test_watch_validates_delays_before_opening(
+    authorized: tuple[ArmMEClient, Mock], interval: float, max_backoff: float
+) -> None:
+    client, request = authorized
+
+    with pytest.raises(ValueError, match="interval"):
+        next(client.watch_panel(_DEVICE, _CODE, interval=interval, max_backoff=max_backoff))
+
+    request.assert_not_called()
+
+
+def test_snapshot_rejects_invalid_partition_before_opening(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+
+    with pytest.raises(ValueError, match="partition"):
+        client.read_snapshot(_DEVICE, _CODE, partition=0)
+
+    request.assert_not_called()

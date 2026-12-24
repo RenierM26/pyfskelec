@@ -2,9 +2,10 @@
 
 [Project home](../README.md) · [Getting started](getting-started.md) · [Home Assistant](home-assistant.md)
 
-Import the client, data models, and exceptions from `pyfskelec`. Methods are
-synchronous and use a `requests.Session`. Pass a session to
-`ArmMEClient(session=session)` and close it when finished.
+Import `ArmMEClient`, data models and exceptions from `pyfskelec`. This
+client is synchronous and uses a `requests.Session`. Pass a session to
+`ArmMEClient(session=session)` and close it when finished. For event loops,
+see [async HTTPS monitoring](#async-https-monitoring).
 
 ## Authentication and discovery
 
@@ -63,6 +64,166 @@ zone rows to get `(name, is_active, bypassed)` tuples; missing names fall back
 to `Zone 1`, `Zone 2`, and so on. `poll_loop(device, panel_code, partition=1)`
 is a logging-oriented helper, not a data-returning loop. It uses
 `panel_session()` and does not reopen a connection after an unconfirmed close.
+
+## Snapshots and watching
+
+- `read_snapshot(device, panel_code, *, partition=1)` returns a `PanelSnapshot`:
+  `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
+  ordered tuple of `zones` for that partition, and `communicator` status. The
+  reads share one session and run sequentially, not atomically. A result is
+  returned only after a confirmed close. A failed read or unconfirmed close
+  does not return a partial snapshot.
+- `watch_panel(device, panel_code, *, partition=1, interval=60, max_backoff=300, stop_event=None)`
+  synchronously yields `PanelStateUpdate` values. On a good sample,
+  `update.available` is true and `update.snapshot` holds the snapshot. On
+  a status read failure with confirmed cleanup, the first failure emits
+  `available=False` with `snapshot=None`. Repeated failures are suppressed;
+  the wait doubles after each failure up to `max_backoff` seconds. Recovery
+  emits a snapshot even when its values match those from before the failure.
+  Successful unchanged samples are suppressed.
+
+Use positive delays with `interval <= max_backoff`. Pass a
+`threading.Event` as `stop_event` to wake a waiting watcher and stop it after
+any current HTTP work finishes. Authentication errors or an unconfirmed
+session open or close propagate and end iteration. If both a status read
+and the close fail, the close error stops the watcher rather than allowing a
+retry on a possibly open panel session. No panel session is held during the
+wait or while the caller processes an update.
+
+These methods do not send alarm-control commands or connect to an MQTT
+broker. A short-lived change between HTTPS samples may not be observed.
+
+## Async HTTPS monitoring
+
+Install `pyfskelec[async]` and import `AsyncArmMEClient`, `MonitoringSnapshot`
+and `PanelSessionError` from `pyfskelec.async_client`. The base install does
+not require aiohttp. See [coordinator polling](home-assistant.md#coordinator-polling)
+for a Home Assistant example.
+
+`AsyncArmMEClient(session, *, timeout=20, communicator_interval=0)` borrows
+an `aiohttp.ClientSession` without changing its default headers or closing
+it. Use one client per account on one event loop. The timeout applies to
+each request, not the whole poll. There is no background task or timer.
+
+- Await `login_password(username, password)`, then `list_devices()` or
+  `get_device_by_id(device_id)`. The async client also supports
+  `get_device_properties(device_id)`, `get_device_realtime_properties(device_id)`
+  and `refresh()`. Authentication and panel transactions are serialized.
+  When possible, expiring credentials are refreshed before a transaction.
+  A GET rejected with HTTP 401 can be retried once after refresh. The
+  client never replays a panel open or close.
+- Await `read_snapshot(device, panel_code, *, partition=1)` with a string
+  of ASCII digits, keeping leading zeros. Each poll opens a panel session,
+  reads all partitions and the selected partition's zones, optionally reads
+  communicator status, then confirms the close. The returned
+  `MonitoringSnapshot` contains `device_id`, `partition`, `partitions`,
+  `zones`, `signal_sim1` and `signal_sim2` from the open response,
+  `communicator`, and `communicator_cached`. Equality ignores the cache flag.
+- A positive `communicator_interval` reuses successful communicator readings
+  per device for that many seconds. Zero fetches them on every poll.
+  A failed or malformed communicator read returns `communicator=None` and
+  drops expired data. The next poll tries again. Authentication failures,
+  failed partition or zone reads and unconfirmed cleanup fail the poll.
+- Cancellation waits for in-flight open and close requests. A confirmed open
+  receives one close attempt, even on cancellation or a parsing error.
+  If an open or close is uncertain, `PanelSessionError` (a subclass of
+  `ArmMERequestError`) blocks further opens for that device on this client.
+  Cancellation still propagates; a later read reports any remaining guard.
+  Only replace the client after confirming the session has ended. The
+  guard is local to the client, not shared across processes or restarts.
+
+## MQTT status feeds
+
+Install `pyfskelec[mqtt]` and import from `pyfskelec.mqtt`. The base package
+does not depend on Paho MQTT. Both watchers are synchronous: keep consuming
+updates in a worker thread, not on an event loop. Use `contextlib.closing`
+on early exit or set a `threading.Event` passed as `stop_event`.
+
+### ArmME MQTT
+
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None)`
+yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
+discovery. The device must be enabled and `device.is_rest is False`. A missing,
+null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
+watcher rejects ineligible devices before connecting and never changes a
+device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-panel).
+
+- **Connection.** MQTT 3.1.1 over `wss://ingress.srnservices.net:8084/mqtt`
+  uses certificate and hostname verification, a fresh client ID, clean
+  session, 60-second keepalive, and the account email and password. Topics
+  use the decimal communicator serial without leading zeros, not the HTTP
+  device ID. The client subscribes at QoS 0 to the exact `Status` and `Info`
+  topics under `Dev/ArmMe/v1/Out/{serial}/`, plus `Panel` in panel mode.
+- **Requests.** After all subscriptions are acknowledged, a panel code
+  (string of digits, preserving leading zeros) opens a panel session
+  (`CON`) and requests panel status (`PST`). Both modes request communicator
+  information (`Info`). These requests use `Dev/ArmMe/v1/In/{serial}/` at
+  QoS 2 without retention. In panel mode, `CON` resends the code every
+  170 seconds to renew the session. With `panel_code=None`, no panel topic
+  is subscribed to or published on. Neither mode sends alarm-control or
+  configuration commands. Closing the watcher disconnects the MQTT client.
+- **State.** `update.snapshot` is an `ArmMEMqttSnapshot` of values reported
+  on this connection. Panel mode waits for at least one partition or zone
+  row; a connection acknowledgement or communicator data alone is not
+  sufficient. Communicator-only mode waits for a recognized communicator
+  value. Retained, malformed and unchanged state messages are ignored.
+  This is a stream of changes, not a complete inventory or an event log.
+- **Failures.** `timeout` applies separately to the socket connection, the
+  first state and each renewal reply. A rejected connection, subscription
+  or panel session, a failed request, or timeout raises `ArmMERequestError`
+  and ends the stream. No automatic retries on those errors. A lost broker
+  connection after startup emits `available=False` with `snapshot=None`
+  and ends iteration by default. A positive `reconnect_delay` waits that
+  many seconds before reconnecting with a fresh state cache. The first
+  failed startup on reconnect ends iteration. There is no automatic HTTPS
+  fallback.
+
+| Snapshot field | Meaning |
+| --- | --- |
+| `device_id` | The selected device's HTTP ID |
+| `partitions` | `PST` rows keyed by reported `IND`. Each `MqttPartitionStatus` includes the raw `status` word (`STA`), arm modes, alarm flags, readiness, `arm_failed`, `ac_fail` and `battery_failure`. |
+| `zones` | `ZST` rows keyed by reported `IND`, not positions within an HTTPS partition. Each `MqttZoneStatus` includes `status`, activity, alarm, bypass flags, `battery_low`, tamper and supervision fault. |
+| `communicator` | `MqttCommunicatorStatus`: raw voltage and signal values, carrier, link, Wi-Fi and serial state, firmware version and indexed inputs, outputs and communicator zones. These zones are separate from panel zones. Missing values remain unknown. |
+
+Each delta replaces only the reported rows or fields. Do not assume the
+indices are contiguous. ArmME interprets the second stay bit as sleep on
+some panels, so `additional_stay_armed[2]` and `sleep_armed` can overlap.
+Use the panel's supported modes to interpret the flags.
+
+This experimental profile follows the ArmME 5.2.9 Android app (build 1524),
+including its connection lifecycle and status decoding. It has been tested
+with synthetic messages and a local TLS WebSocket broker, not with a live
+ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
+
+### Separately provisioned feed
+
+- `MqttBroker(host, *, port=8883, username=None, password=None, client_id="", tls_context=None)`
+  uses certificate and hostname verification. The default uses trusted
+  system CAs; a verifying `ssl.SSLContext` can configure a private CA or
+  a client certificate. Supply only credentials and a client ID provisioned
+  for this broker. An empty client ID asks the broker to assign one.
+- `watch_mqtt_panel(broker, topics, decode, *, device_id, partition=1, timeout=10, accept_retained=False, stop_event=None)`
+  connects using MQTT 3.1.1 and subscribes at QoS 1 to exact topic names
+  (no wildcards). It never publishes, discovers brokers, logs into ArmME,
+  requests initial state from a panel, or switches transports automatically.
+- `decode(topic, payload)` is supplied by the caller. It translates the
+  feed to a complete `PanelSnapshot` for the specified device and partition
+  or returns `None` for irrelevant or incomplete messages. Do not construct
+  a snapshot from a delta until its baseline is known. An invalid or
+  misrouted snapshot ends iteration with `ArmMERequestError`.
+
+A snapshot is emitted only after the broker acknowledges all requested
+topics. Unchanged states are suppressed. The timeout applies to the socket
+connect and, separately, to waiting for the first complete state. Rejected
+connections or subscriptions, a timeout, and disconnect before the initial
+state raise `ArmMERequestError`. A later disconnect emits one unavailable
+update and ends iteration. Handle retries or fall back to the HTTPS watcher
+in the caller.
+
+Retained messages are ignored by default. Only accept them if the
+deployment defines how to handle stale data. A broker connection or
+retained snapshot is not proof that a panel is online, and MQTT status
+updates are not a guaranteed alarm event history.
 
 ## Status models
 
