@@ -1,4 +1,4 @@
-# Monitoring API reference
+# Monitoring and control API reference
 
 [Project home](../README.md) · [Getting started](getting-started.md) · [Home Assistant](home-assistant.md)
 
@@ -23,7 +23,10 @@ see [async HTTPS monitoring](#async-https-monitoring).
 | `get_app_versions()` | `AppVersionInfo` |
 
 An authenticated request refreshes an expiring token when a refresh token is
-available. A 401 can trigger one refresh and retry. Keep token bundles,
+available. A 401 on a status GET can trigger one refresh and retry.
+Panel commands are not retried. Capabilities and action results accept JSON
+booleans and legacy integer 0/1 flags, not strings. Pass a real boolean
+to `set_zone_bypass`, including on the low-level API. Keep token bundles,
 including their `.raw` dictionaries, out of logs.
 
 A valid device list can be empty. Each row must be an object, and its
@@ -107,7 +110,8 @@ each request, not the whole poll. There is no background task or timer.
 
 - Await `login_password(username, password)`, then `list_devices()` or
   `get_device_by_id(device_id)`. The async client also supports
-  `get_device_properties(device_id)`, `get_device_realtime_properties(device_id)`
+  `get_device_capability(device_id)`, `get_device_properties(device_id)`,
+  `get_device_realtime_properties(device_id)`
   and `refresh()`. Authentication and panel transactions are serialized.
   When possible, expiring credentials are refreshed before a transaction.
   A GET rejected with HTTP 401 can be retried once after refresh. The
@@ -131,6 +135,52 @@ each request, not the whole poll. There is no background task or timer.
   Cancellation still propagates; a later read reports any remaining guard.
   Only replace the client after confirming the session has ended. The
   guard is local to the client, not shared across processes or restarts.
+
+## Verified HTTPS controls
+
+Both `ArmMEClient` and `AsyncArmMEClient` offer these methods. Await them on
+the async client. **These can change the state of a real alarm.** Pass an
+enabled REST device from discovery and an ASCII digit string for the code.
+Keep leading zeros. Neither method uses MQTT.
+
+- `set_partition_mode(device, panel_code, *, mode, partition=1, stay_id=1)`
+  returns the confirmed `PartitionStatus`. Use `"away"`, `"stay"`, `"sleep"` or
+  `"disarm"`. Only stay accepts a non-default profile. There is no automatic
+  disarm, reset or bypass to make an arm request succeed.
+- `set_zone_bypass_verified(device, panel_code, *, zone, bypass, partition=1)`
+  returns the confirmed `ZoneStatus`. Use `True` to bypass one zone or
+  `False` to remove its bypass. This is not a toggle.
+
+Each call fetches current capabilities, checks the operation, status support
+and one-based bounds, then opens a panel session. A non-empty partition
+access list must include the requested partition. The panel still decides
+whether the account and code are authorized. Status lists are interpreted
+in panel order, starting at 1. The client reads the target first and skips
+the write if the requested state is already confirmed. Arming is refused
+during an alarm, exit delay or required reset, or to change from a different
+armed state. Partition checks require explicit status for advertised stay
+profiles and sleep mode. Disarm also requires an explicit stay 1 flag.
+
+After one command POST, a positive acknowledgement **is not proof of state**.
+The client checks the target immediately and, if still pending, up to twice
+more at one-second intervals. A longer exit delay may outlast these checks.
+Only a matching status and confirmed session close result in a return value.
+The existing synchronous low-level actions still return acknowledgements,
+not verified state. Avoid HTTP middleware that retries POST requests.
+
+- `CommandRejectedError` indicates a failed precondition or an explicit
+  rejection. `CommandUnconfirmedError` means the write may have taken effect:
+  check current status before deciding what to do. **Do not replay the command.**
+- `PanelSessionError` means the session may still be open. This blocks further
+  opens on that client for the device. All three exceptions derive from
+  `ArmMERequestError` and are exported from `pyfskelec`.
+- Cancellation of an async command waits for a dispatched POST and session
+  cleanup. It does not roll back the action. Reconcile state on the next
+  safe read. Use one async client for polling and controls. Serialize any
+  other access, including low-level sync calls, in the application.
+
+Command payloads and read-back behavior have been checked against synthetic
+HTTP responses, not by sending commands to a live alarm.
 
 ## MQTT status feeds
 
@@ -265,7 +315,9 @@ modes appear in `additional_stay_armed`, keyed by integer mode numbers
 starting at 2. A missing key was not returned; a reported `null` is `None`.
 
 The optional flags are `sleep_armed`, `not_ready_status`, `panic_alarmed`,
-`silent_alarmed`, `burglar_alarmed`, `medical_alarmed`, and `other_alarmed`.
+`silent_alarmed`, `burglar_alarmed`, `medical_alarmed`, `other_alarmed`,
+`battery_failure` (`BattFail`), `arm_failed` (`ArmFail`), `reset_required`
+(`ResetRequired`) and `exit_delay` (`ExitDelay`, a flag, not a countdown).
 For each of these, omitted or `null` means unknown (`None`), not `False`.
 
 ```python
@@ -283,7 +335,8 @@ assert partition.additional_stay_armed.get(3) is None
 
 `is_active` and `bypassed` are required and keep their existing meanings.
 `alarmed`, `tamper`, `armed`, `supervision`, `supervision_fault`,
-`auto_bypassed`, and `manual_bypassed` are optional flags. `status` is the
+`auto_bypassed`, `manual_bypassed` and `battery_low` (`BattLow`) are optional
+flags. `status` is the
 reported integer code, or `None` if absent or null; the SDK does not interpret
 the code. As with partitions, boolean flags accept JSON booleans and the
 legacy integer values `0` and `1`, not strings.

@@ -19,15 +19,16 @@ class MqttPartitionStatus(PartitionStatus):
     """Partition flags plus the original PST status word."""
 
     status: int
-    arm_failed: bool
-    battery_failure: bool
+    # These bits are required on MQTT, even though HTTP can omit them.
+    arm_failed: bool = field()
+    battery_failure: bool = field()
 
 
 @dataclass(frozen=True, kw_only=True)
 class MqttZoneStatus(ZoneStatus):
     """Zone flags plus the low-battery bit reported in ZST."""
 
-    battery_low: bool
+    battery_low: bool = field()
 
 
 @dataclass(frozen=True)
