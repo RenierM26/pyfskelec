@@ -17,6 +17,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ### Changed
 
+- The PyPI listing now identifies the supported alarm systems and links to
+  documentation, the changelog, and the Home Assistant integration.
 - Token requests distinguish an explicit credential rejection
   (`ArmMEAuthError`) from other token failures (`ArmMERequestError`). A
   malformed refresh response does not replace the installed token.
