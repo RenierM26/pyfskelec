@@ -44,6 +44,7 @@ from .models import (
     DeviceNotificationSubscriptions,
     DeviceOpenInfo,
     DeviceProperties,
+    DeviceRealtimeProperties,
     DeviceSummary,
     OperationResult,
     PartitionStatus,
@@ -54,17 +55,21 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+_REALTIME_PROPERTIES = "/api/AlarmPanelConfig/GetDeviceRealtimeProperties"
 _OPEN_CONNECTION = "/api/DeviceConnection/Open"
 _PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
 _ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
+_COM_STATUS = "/api/AlarmSystem/ComStatus"
 _ZONE_BYPASS = "/api/AlarmSystem/ZoneBypass"
 _AWAY_ARM = "/api/AlarmSystem/AwayArm"
 _DISARM = "/api/AlarmSystem/Disarm"
 _STAY_ARM = "/api/AlarmSystem/StayArm"
-_PANEL_CODE_ENDPOINTS = (
+_PANEL_PRIVATE_ENDPOINTS = (
+    _REALTIME_PROPERTIES,
     _OPEN_CONNECTION,
     _PARTITION_STATUS,
     _ZONE_STATUS,
+    _COM_STATUS,
     _ZONE_BYPASS,
     _AWAY_ARM,
     _DISARM,
@@ -74,7 +79,7 @@ _PanelResult = TypeVar("_PanelResult")
 
 
 def _panel_endpoint(path: str) -> str | None:
-    """Return the static endpoint label for requests carrying a panel code."""
+    """Return the static label for a request with private panel context."""
     try:
         route = "/" + urlsplit(path).path.lstrip("/")
     except ValueError:
@@ -82,7 +87,7 @@ def _panel_endpoint(path: str) -> str | None:
     return next(
         (
             endpoint
-            for endpoint in _PANEL_CODE_ENDPOINTS
+            for endpoint in _PANEL_PRIVATE_ENDPOINTS
             if route == endpoint or route.startswith(f"{endpoint}/")
         ),
         None,
@@ -123,7 +128,10 @@ def _redact_panel_diagnostics(data: dict[str, Any], panel_code: str) -> dict[str
 
 
 def _parse_panel_object(
-    data: object, parser: Callable[[dict[str, Any]], _PanelResult], endpoint: str, panel_code: str
+    data: object,
+    parser: Callable[[dict[str, Any]], _PanelResult],
+    endpoint: str,
+    panel_code: str = "",
 ) -> _PanelResult:
     """Parse a panel response without echoing malformed values in exceptions."""
     if isinstance(data, dict):
@@ -359,7 +367,7 @@ class ArmMEClient:
         status = "409 Conflict" if response.status_code == 409 else str(response.status_code)
         endpoint = _panel_endpoint(path)
         if endpoint is not None:
-            # The full path and the server's error body may both contain the code.
+            # The path and error body may contain private panel details.
             raise ArmMERequestError(f"{method.upper()} {endpoint} -> {status}")
 
         detail = self._format_error_detail(response)
@@ -422,6 +430,11 @@ class ArmMEClient:
         )
         return DeviceProperties.from_json(data)
 
+    def get_device_realtime_properties(self, device_id: int) -> DeviceRealtimeProperties:
+        """Read current communicator properties without a panel code or session."""
+        data = self.get_json(f"{_REALTIME_PROPERTIES}/{int(device_id)}")
+        return _parse_panel_object(data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES)
+
     def get_company_info_for_device(self, device_id: int) -> CompanyInfo:
         """GET /api/company/GetCompanyInfoForDevice/{device_id}."""
         data = self.get_json(f"/api/company/GetCompanyInfoForDevice/{int(device_id)}")
@@ -443,15 +456,15 @@ class ArmMEClient:
         rep: int = 0,
         session_id: str,
     ) -> ComStatus:
-        """GET /api/AlarmSystem/ComStatus for current session."""
+        """Get communicator status for the current session.
+
+        The panel code argument is retained for compatibility; this read does not send it.
+        """
         path = (
-            f"/api/AlarmSystem/ComStatus/{int(device_type_id)}/{int(device_id)}/"
+            f"{_COM_STATUS}/{int(device_type_id)}/{int(device_id)}/"
             f"{self.client_id}/{int(rep)}/{session_id}"
         )
-        data = self.get_json(path)
-        if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected ComStatus payload: {data!r}")
-        return ComStatus.from_json(data)
+        return _parse_panel_object(self.get_json(path), ComStatus.from_json, _COM_STATUS)
 
     def get_app_versions(self) -> AppVersionInfo:
         """GET /api/Maintenance/AllAppVersions/{client_id}."""

@@ -11,12 +11,20 @@ Unofficial Python client for ArmME / MiFalcon alarm systems. It is used by the [
 ## Features
 
 - Password and refresh-token authentication against the `/Token` endpoint
-- Device discovery: list devices, fetch capabilities, properties, and company branding
+- Device discovery: list devices, fetch capabilities, properties, realtime communicator readings, and company branding
 - Connection control: open/close session, ping the panel, retrieve COM status
 - Alarm-system polling helpers: partitions, zones, and COM settings status
 - Push registration helper
 - Typed data models with dataclass parsing utilities
 - CLI (`python -m pyfskelec`) to quickly inspect accounts and panels
+
+## Documentation
+
+- [Getting started](docs/getting-started.md): set up a client, discover devices, and read panel status.
+- [Monitoring API reference](docs/api-reference.md): methods, return types, status fields, and errors.
+- [Home Assistant compatibility](docs/home-assistant.md): integration pins, testing, and panel coverage.
+
+The guides describe the library in this repository. Installed releases can lag behind it.
 
 ## Installation
 
@@ -67,7 +75,7 @@ For operations that send a panel code, the client reports HTTP errors by endpoin
 ## Client error handling
 
 - An explicit OAuth `invalid_grant` response raises `ArmMEAuthError`, so a caller can ask for credentials again. Other token endpoint failures raise `ArmMERequestError`. A malformed replacement token does not overwrite the installed credentials.
-- Partition rows require `AwayArmed` and `Alarmed`; zone rows require `IsActive` and `Bypassed`. Status flags accept JSON booleans and integer `0` or `1`, not text or arbitrary truthy values. Omitted legacy `AcFail` and `StayArmed1` fields keep their existing defaults.
+- Malformed panel status responses raise `ArmMERequestError`. New optional partition and zone fields distinguish unknown values from `False`. See the [status model reference](docs/api-reference.md#status-models) for the supported fields and defaults.
 - `start_session()` requires a confirmed open before returning a session ID. `poll_loop()` attempts cleanup even when a later request fails and preserves the original polling error if cleanup also fails.
 
 ## Development
@@ -79,7 +87,7 @@ python -m pip install -e '.[test,lint]'
 python -m pip check
 python -m ruff check .
 python -m ruff format --check .
-codespell pyfskelec tests setup.py README.md pyproject.toml .github
+codespell pyfskelec tests docs setup.py README.md pyproject.toml .github
 python -m mypy .
 python -m pyright pyfskelec
 python -m pip_audit --progress-spinner off --skip-editable

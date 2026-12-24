@@ -1,0 +1,160 @@
+# Monitoring API reference
+
+[Project home](../README.md) · [Getting started](getting-started.md) · [Home Assistant](home-assistant.md)
+
+Import the client, data models, and exceptions from `pyfskelec`. Methods are
+synchronous and use a `requests.Session`. Pass a session to
+`ArmMEClient(session=session)` and close it when finished.
+
+## Authentication and discovery
+
+| Method | Result |
+| --- | --- |
+| `login_password(username, password, *, scope=None)` | `TokenBundle`, installed on the client after validation |
+| `refresh()` | Replaces the installed token only after a valid response and returns the new `TokenBundle` |
+| `list_devices()` | `list[DeviceSummary]` for the account |
+| `get_device_by_id(device_id)`, `get_device_by_serial(serial_no)` | Matching `DeviceSummary` or `None` |
+| `get_device_capability(device_id)` | `DeviceCapability` |
+| `get_device_properties(device_id)` | `DeviceProperties`, including configured names in `.names` |
+| `get_device_realtime_properties(device_id)` | [`DeviceRealtimeProperties`](#devicerealtimeproperties); no panel code or session required |
+| `get_company_info_for_device(device_id)` | `CompanyInfo` |
+| `get_account_profile()` | `AccountProfile` |
+| `get_app_versions()` | `AppVersionInfo` |
+
+An authenticated request refreshes an expiring token when a refresh token is
+available. A 401 can trigger one refresh and retry. Keep token bundles,
+including their `.raw` dictionaries, out of logs.
+
+## Sessions and reads
+
+Call `start_session(device, panel_code)` to obtain
+`(session_id, DeviceOpenInfo)`. It raises if the panel does not confirm the
+open. Pass that session ID to the status reads for the same device. Call
+`close_connection(device_id)` in a `finally` block after a confirmed open; the
+returned `OperationResult.succeeded` indicates whether the close was confirmed.
+Closing a panel connection and closing the HTTP session are separate operations.
+
+| Method | Result |
+| --- | --- |
+| `partition_status_all(device_type_id, device_id, panel_code, *, session_id, rep=0)` | `list[PartitionStatus]` or `ApiFailure` |
+| `zone_status(device_type_id, device_id, panel_code, partition, *, session_id, rep=0)` | `list[ZoneStatus]` or `ApiFailure` |
+| `get_com_status(device_type_id, device_id, panel_code, *, rep=0, session_id)` | `ComStatus`; the panel-code argument is retained for compatibility but is not sent |
+| `com_settings_status(device_id, device_type_id, *, session_id, rep=0)` | `list[ComSettingStatus]`; note the argument order |
+| `ping_device(device_id)` | `PingResult` |
+
+An empty list is a list response, not an `ApiFailure`. Use
+`map_zone_status_to_names(zones, properties.names.zone_names)` with a list of
+zone rows to get `(name, is_active, bypassed)` tuples; missing names fall back
+to `Zone 1`, `Zone 2`, and so on. `poll_loop(device, panel_code, partition=1)`
+is a logging-oriented helper, not a data-returning loop. It attempts cleanup
+for every confirmed session.
+
+## Status models
+
+Use the snake-case attributes on the returned dataclasses. If you already
+have a JSON object, use the model's `from_json()` method. Examples below use
+synthetic input and do not make HTTP requests.
+
+### DeviceRealtimeProperties
+
+After logging in, call `get_device_realtime_properties(device_id)` for
+communicator readings. Unlike partition and zone reads, this does not need
+a panel code or a connection opened with `start_session()`. Use
+`get_device_properties()` instead for configured names and other metadata.
+
+- `ss1` and `ss2` are finite JSON numbers returned as floats without unit conversion.
+- `serial_protocol` and `version_number` are strings. `serial_state` is the reported integer; the SDK does not interpret it.
+- `serial_ready`, `always_available_enabled`, `sigfox_enabled`, and `wireless_enabled` are booleans.
+
+Omitted or null fields are `None`, distinct from `False` and zero. A response
+must contain at least one recognized field. A failed or malformed response
+raises `ArmMERequestError` when read through the client.
+
+```python
+from pyfskelec import DeviceRealtimeProperties
+
+link = DeviceRealtimeProperties.from_json(
+    {"SS1": 12.5, "SerialReady": False, "VersionNumber": "example-version"}
+)
+assert link.ss1 == 12.5
+assert link.serial_ready is False
+assert link.ss2 is None
+```
+
+### PartitionStatus
+
+`away_armed` and `alarmed` are required. The legacy `ac_fail` and
+`stay_armed1` fields default to `False` when omitted. The other reported stay
+modes appear in `additional_stay_armed`, keyed by integer mode numbers
+starting at 2. A missing key was not returned; a reported `null` is `None`.
+
+The optional flags are `sleep_armed`, `not_ready_status`, `panic_alarmed`,
+`silent_alarmed`, `burglar_alarmed`, `medical_alarmed`, and `other_alarmed`.
+For each of these, omitted or `null` means unknown (`None`), not `False`.
+
+```python
+from pyfskelec import PartitionStatus
+
+partition = PartitionStatus.from_json(
+    {"AwayArmed": False, "Alarmed": False, "StayArmed2": False, "SleepArmed": True}
+)
+assert partition.sleep_armed is True
+assert partition.additional_stay_armed[2] is False
+assert partition.additional_stay_armed.get(3) is None
+```
+
+### ZoneStatus
+
+`is_active` and `bypassed` are required and keep their existing meanings.
+`alarmed`, `tamper`, `armed`, `supervision`, `supervision_fault`,
+`auto_bypassed`, and `manual_bypassed` are optional flags. `status` is the
+reported integer code, or `None` if absent or null; the SDK does not interpret
+the code. As with partitions, boolean flags accept JSON booleans and the
+legacy integer values `0` and `1`, not strings.
+
+```python
+from pyfskelec import ZoneStatus
+
+zone = ZoneStatus.from_json(
+    {"IsActive": False, "Bypassed": False, "SupervisionFault": False, "Status": 0}
+)
+assert zone.supervision_fault is False
+assert zone.tamper is None
+assert zone.status == 0
+```
+
+### ComStatus
+
+`ac_fail` is a boolean; `inputs` and `outputs` are ordered lists of booleans.
+Omitted or null values retain the legacy defaults of `False` or empty lists.
+Strings, integer flags, and non-boolean array elements are rejected.
+`system_voltage` is left in the reported representation (text, a number, or
+`None`), and `version_number` is optional.
+
+```python
+from pyfskelec import ComStatus
+
+comm = ComStatus.from_json({"AcFail": False, "Inputs": [True, False], "SystemVoltage": 12.7})
+assert comm.inputs == [True, False]
+assert comm.outputs == []
+assert comm.system_voltage == 12.7
+```
+
+## Errors
+
+- `ArmMEAuthError` means authentication is required or the token endpoint
+  explicitly rejected credentials (`invalid_grant`). Ask for credentials again
+  when they were rejected, not on every API error.
+- `ArmMERequestError` covers failed authentication requests that do not indicate
+  credential rejection, unconfirmed session opens, and malformed panel status
+  responses. The panel status error messages omit response contents and
+  full request paths.
+- `ApiFailure` is a returned model, not an exception. Check for it before using
+  partition or zone rows as state; it can expose a vendor error code.
+- Direct model parsing can raise `ValueError` on an invalid field. Some
+  lower-level or non-panel client calls can also propagate
+  `requests.RequestException`.
+
+HTTP debug logging is separate from SDK error handling and can still expose
+request paths and account or panel data. Do not enable it when sharing logs
+from a real account.
