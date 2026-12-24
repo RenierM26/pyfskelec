@@ -258,6 +258,79 @@ async def test_verified_zone(monkeypatch: pytest.MonkeyPatch, transport: str, by
 
 @_BOTH
 @_run
+async def test_panel_wide_access(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    """The account scope is panel-wide, but every request still targets partition 2."""
+    device = DeviceSummary.from_json(
+        {
+            "DeviceId": 42,
+            "DeviceTypeId": 7,
+            "IsRest": True,
+            "Enabled": True,
+            "PartitionAccess": [{"Partition": -1, "Role": 1}],
+        }
+    )
+    async with _server(monkeypatch, transport) as panel:
+        bypassed = {**_ZONE, "Bypassed": True}
+        panel.replies["ZoneStatus"] = [[bypassed, _ZONE], [_ZONE, bypassed]]
+        result = await panel.invoke("set_zone_bypass_verified", device=device, zone=2, bypass=True)
+        assert result == ZoneStatus.from_json(bypassed)
+        assert panel.calls == [_CAPS, "Open", "ZoneStatus", "ZoneBypass", "ZoneStatus", "Close"]
+        assert f"/ZoneStatus/7/42/{_CODE}/2/" in panel.paths[2]
+        assert panel.paths[2] == panel.paths[4]
+        assert [(w["Partition"], w["ZoneId"]) for w in panel.writes] == [(2, 2)]
+        assert device.partition_access == [PartitionAccess(partition=-1, role=1)]
+
+        panel.calls.clear()
+        panel.replies[_READ] = [[_AWAY, _OFF], [_OFF, _AWAY]]
+        assert await panel.invoke(device=device, mode="away") == PartitionStatus.from_json(_AWAY)
+        assert panel.calls == [_CAPS, "Open", _READ, "AwayArm", _READ, "Close"]
+        assert panel.writes[-1]["Partition"] == 2
+
+
+@_BOTH
+@_run
+async def test_partition_scope_limits(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    """Neither an unrelated row nor a wildcard can override target checks."""
+    async with _server(monkeypatch, transport) as panel:
+        for number in (-2, 0, 1):
+            restricted = replace(_DEVICE, partition_access=[PartitionAccess(number, 1)])
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(
+                    "set_zone_bypass_verified", device=restricted, zone=2, bypass=True
+                )
+        assert not panel.calls
+        device = replace(_DEVICE, partition_access=[PartitionAccess(-1, 1)])
+        for field, value in (("Partitions", 1), ("Zones", 1), ("ZoneBypass", False)):
+            panel.replies[_CAPS] = [{**_CAP, field: value}]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke("set_zone_bypass_verified", device=device, zone=2, bypass=True)
+        assert panel.calls == [_CAPS] * 3
+        assert not panel.writes
+
+
+@pytest.mark.parametrize("number", [True, -1.0, -1.5, 1.9, "-1.0", " -1"])
+def test_no_lossy_partition_access(number: object) -> None:
+    """Coercion must not turn malformed data into a wildcard or numbered access."""
+    with pytest.raises(ValueError):
+        DeviceSummary.from_json({"PartitionAccess": [{"Partition": number, "Role": 1}]})
+
+
+def test_partition_access_scope() -> None:
+    """Account scope is separate from advertised bounds and panel authorization."""
+    all_partitions = replace(_DEVICE, partition_access=[PartitionAccess(-1, 1)])
+    restricted = DeviceSummary.from_json({"PartitionAccess": [{"Partition": "2", "Role": "3"}]})
+    for device in (_DEVICE, restricted, all_partitions):
+        assert not device.has_partition_access(-1)
+        assert not device.has_partition_access(0)
+        assert not device.has_partition_access(True)
+        assert device.has_partition_access(2)
+    assert not restricted.has_partition_access(1)
+    assert all_partitions.has_partition_access(1)
+    assert all_partitions.has_partition_access(8)
+
+
+@_BOTH
+@_run
 async def test_validate_before_open(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
     async with _server(monkeypatch, transport) as panel:
         for change in (

@@ -81,7 +81,7 @@ def _communicator_flags(data: dict[str, Any], name: str) -> list[bool]:
 
 @dataclass(frozen=True)
 class PartitionAccess:
-    """Role mapping for a single alarm partition."""
+    """Role mapping for one partition, or all partitions when the number is -1."""
 
     partition: int
     role: int
@@ -89,10 +89,13 @@ class PartitionAccess:
     @staticmethod
     def from_json(data: dict[str, Any]) -> PartitionAccess:
         """Return a PartitionAccess parsed from an API payload."""
-        return PartitionAccess(
-            partition=int(data.get("Partition", 0)),
-            role=int(data.get("Role", 0)),
-        )
+        number = data.get("Partition", 0)
+        # int() alone would turn True into 1 or a negative fraction into -1.
+        if type(number) is not int and not (
+            isinstance(number, str) and re.fullmatch(r"-1|[0-9]+", number)
+        ):
+            raise ValueError("Invalid partition access number")
+        return PartitionAccess(partition=int(number), role=int(data.get("Role", 0)))
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,19 @@ class DeviceSummary:
     version_config: str | None
     panel_type_id: int | None
     panel_type_name: str | None
+
+    def has_partition_access(self, partition: int) -> bool:
+        """Check account scope only, not device limits or authorization for an action.
+
+        ArmME treats an empty list or an entry for -1 as panel-wide. The
+        marker is never itself a valid target. Keep the original roles intact.
+        """
+        if type(partition) is not int or partition < 1:
+            return False
+        return not self.partition_access or any(
+            type(row.partition) is int and row.partition in (-1, partition)
+            for row in self.partition_access
+        )
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> DeviceSummary:

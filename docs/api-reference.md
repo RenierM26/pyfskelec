@@ -182,9 +182,15 @@ Keep leading zeros. Neither method uses MQTT.
   `False` to remove its bypass. This is not a toggle.
 
 Each call fetches current capabilities, checks the operation, status support
-and one-based bounds, then opens a panel session. A non-empty partition
-access list must include the requested partition. The panel still decides
-whether the account and code are authorized. Status lists are interpreted
+and one-based bounds, then opens a panel session.
+`DeviceSummary.has_partition_access(partition)` checks the account's scope:
+an omitted, null or empty access list imposes no partition filter, and
+`Partition: -1` in the list covers all partitions. Otherwise the requested
+number must be listed. The marker is **not** a command target. Always pass
+a positive partition within the advertised count. The SDK preserves roles;
+the panel still decides whether the account and code are authorized.
+
+Status lists are interpreted
 in panel order, starting at 1. The client reads the target first and skips
 the write if the requested state is already confirmed. Arming is refused
 during an alarm, exit delay or required reset, or to change from a different
