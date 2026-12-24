@@ -3,11 +3,14 @@
 [![PyPI](https://img.shields.io/pypi/v/pyfskelec)](https://pypi.org/project/pyfskelec/)
 [![CI](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml/badge.svg)](https://github.com/RenierM26/pyfskelec/actions/workflows/ci.yml)
 
-Unofficial Python client for ArmME / MiFalcon alarm systems.
+`pyfskelec` is an unofficial Python client for ArmME and MiFalcon alarm
+panels. It connects to the ArmME cloud service to discover devices, read
+panel status, and use supported controls.
 
-**Using Home Assistant?** [FSK ArmME](https://github.com/RenierM26/fsk_armme) installs
-its pinned SDK version for you. See the
-[Home Assistant guide](https://github.com/RenierM26/pyfskelec/blob/main/docs/home-assistant.md)
+**Using Home Assistant?** Use the
+[FSK ArmME integration for Home Assistant](https://github.com/RenierM26/fsk_armme).
+It installs the SDK for you; you don't need to install `pyfskelec` separately.
+See the [Home Assistant guide](https://github.com/RenierM26/pyfskelec/blob/main/docs/home-assistant.md)
 for compatibility and panel coverage.
 
 > ⚠️ This project is not affiliated with or endorsed by the ArmME / MiFalcon vendor. Use at your own risk and abide by the terms of service of the cloud API.
@@ -86,7 +89,9 @@ explains how to manage a panel connection and handle cleanup errors.
 See the [contributor guide](https://github.com/RenierM26/pyfskelec/blob/main/CONTRIBUTING.md)
 for setup, offline tests, and lint checks. Use the
 [bug-report form](https://github.com/RenierM26/pyfskelec/issues/new?template=bug_report.yml)
-for SDK bugs, and redact private data before sharing output.
+for SDK bugs, and redact private data before sharing output. Report
+vulnerabilities privately using the
+[security policy](https://github.com/RenierM26/pyfskelec/security/policy).
 
 ## License
 

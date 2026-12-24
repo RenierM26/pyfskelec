@@ -5,16 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pyfskelec"
 version = "0.1.4"
-description = "Unofficial client library for the ArmME / MiFalcon (pyfskelec) API."
+description = "Unofficial Python client for ArmME and MiFalcon alarm panels, used by the FSK ArmME integration for Home Assistant."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [{ name = "Renier Moorcroft", email = "RenierM26@users.github.com" }]
 dependencies = ["requests"]
+keywords = ["armme", "mifalcon", "fsk electronics", "home assistant", "home automation", "alarm panel"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Home Automation",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
 [project.urls]
 Homepage = "https://github.com/RenierM26/pyfskelec/"
+Documentation = "https://github.com/RenierM26/pyfskelec/blob/main/docs/getting-started.md"
+Changelog = "https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md"
+Issues = "https://github.com/RenierM26/pyfskelec/issues"
+"Security policy" = "https://github.com/RenierM26/pyfskelec/security/policy"
+"Home Assistant integration" = "https://github.com/RenierM26/fsk_armme"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
