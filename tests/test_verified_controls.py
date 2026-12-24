@@ -459,3 +459,64 @@ async def test_cancellation_waits_for_command_before_close_and_poll(
             "ComStatus",
             "Close",
         ]
+
+
+@_BOTH
+@pytest.mark.parametrize("step", ["Open", "Close", "ReadAndClose"])
+@_run
+async def test_uncertain_poll_blocks_poll_and_command(
+    monkeypatch: pytest.MonkeyPatch, transport: str, step: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        if step == "Open":
+            panel.replies["Open"] = [{"Succeeded": "true"}]
+        else:
+            panel.replies["Close"] = [{"Succeeded": False}]
+        if step == "ReadAndClose":
+            panel.replies[_READ] = [{"Succeeded": False}]
+        with pytest.raises(PanelSessionError):
+            await panel.invoke("read_snapshot")
+        expected = {
+            "Open": ["Open"],
+            "Close": ["Open", _READ, "ZoneStatus", "ComStatus", "Close"],
+            "ReadAndClose": ["Open", _READ, "Close"],
+        }
+        assert panel.calls == expected[step]
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await panel.invoke("read_snapshot")
+        with pytest.raises(PanelSessionError, match="refusing"):
+            await panel.invoke(mode="away")
+        assert panel.calls == expected[step]
+        other = replace(_DEVICE, device_id=43)
+        assert (await panel.invoke("read_snapshot", device=other)).device_id == 43
+        assert not panel.writes
+
+
+@_BOTH
+@pytest.mark.parametrize("value", ["not-a-number", "inf"])
+@_run
+async def test_open_ack_precedes_metadata_parsing(
+    monkeypatch: pytest.MonkeyPatch, transport: str, value: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies["Open"] = [{"Succeeded": 1, "SS1": value}]
+        with pytest.raises(ArmMERequestError):
+            await panel.invoke("read_snapshot")
+        assert panel.calls == ["Open", "Close"]
+        await panel.invoke("read_snapshot")
+        assert panel.calls[2:] == ["Open", _READ, "ZoneStatus", "ComStatus", "Close"]
+
+
+@_BOTH
+@_run
+async def test_refused_session_does_not_require_cleanup_or_block_next_poll(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies["Open"] = [{"Succeeded": 0}, web.Response(status=401)]
+        with pytest.raises(CommandRejectedError):
+            await panel.invoke("read_snapshot")
+        with pytest.raises(ArmMEAuthError):
+            await panel.invoke("read_snapshot")
+        await panel.invoke("read_snapshot")
+        assert panel.calls == ["Open", "Open", "Open", _READ, "ZoneStatus", "ComStatus", "Close"]

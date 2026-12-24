@@ -5,17 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from ._protocol import (
+    _AWAY_ARM,
+    _DISARM,
+    _SLEEP_ARM,
+    _STAY_ARM,
+    _ZONE_BYPASS,
+    panel_action_payload,
+    panel_status_path,
+)
 from .exceptions import ArmMERequestError, CommandRejectedError, CommandUnconfirmedError
 from .models import DeviceCapability, DeviceSummary, OperationResult, PartitionStatus, ZoneStatus
 
 PartitionMode = Literal["away", "stay", "sleep", "disarm"]
-_ACTIONS = {
-    "away": "/api/AlarmSystem/AwayArm",
-    "stay": "/api/AlarmSystem/StayArm",
-    "sleep": "/api/AlarmSystem/SleepArm",
-    "disarm": "/api/AlarmSystem/Disarm",
-}
-_ZONE_BYPASS = "/api/AlarmSystem/ZoneBypass"
+_ACTIONS = {"away": _AWAY_ARM, "stay": _STAY_ARM, "sleep": _SLEEP_ARM, "disarm": _DISARM}
 # Initial read-back plus two delayed reads. An exit delay may outlast this window.
 READ_DELAYS = (0, 1, 1)
 
@@ -214,16 +217,11 @@ def command_payload(
     client_id: str,
     sid: str,
 ) -> dict[str, object]:
-    return {
-        "DeviceTypeId": device.device_type_id,
-        "DeviceId": device.device_id,
-        "PanelCode": code,
-        "Partition": command.partition,
-        "MobileClientId": client_id,
-        "Rep": 0,
-        "SessionId": sid,
-        **command.fields(),
-    }
+    payload = panel_action_payload(
+        device.device_type_id, device.device_id, code, command.partition, client_id, sid
+    )
+    payload.update(command.fields())
+    return payload
 
 
 def status_path(
@@ -233,8 +231,11 @@ def status_path(
     client_id: str,
     sid: str,
 ) -> str:
-    prefix = f"{device.device_type_id}/{device.device_id}/{code}"
-    suffix = f"{client_id}/0/{sid}"
-    if isinstance(command, ZoneCommand):
-        return f"/api/AlarmSystem/ZoneStatus/{prefix}/{command.partition}/{suffix}"
-    return f"/api/AlarmSystem/PartitionStatusAll/{prefix}/{suffix}"
+    return panel_status_path(
+        device.device_type_id,
+        device.device_id,
+        code,
+        client_id,
+        sid,
+        partition=command.partition if isinstance(command, ZoneCommand) else None,
+    )
