@@ -506,6 +506,94 @@ async def test_uncertain_session_blocks_reopen(
         assert panel.calls.count("Close") == panel.calls.count("AwayArm") == int(step == "Close")
 
 
+@pytest.mark.parametrize("operation", ["poll", "arm", "bypass"])
+@_run
+async def test_cancelled_open_preserves_refusal(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """A settled refusal belongs to this cancellation, not the next transaction."""
+    async with _server(monkeypatch, "async") as panel:
+        assert isinstance(panel.sdk, AsyncArmMEClient)
+        panel.block = "Open"
+        panel.replies["Open"] = [{"Succeeded": False, "Message": _CODE}]
+        async with asyncio.timeout(3):
+            if operation == "poll":
+                call = panel.invoke("read_snapshot")
+            elif operation == "arm":
+                call = panel.invoke(mode="away")
+            else:
+                call = panel.invoke("set_zone_bypass_verified", zone=1, bypass=True)
+            task = asyncio.create_task(call)
+            await panel.started.wait()
+            task.cancel("stop")
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            panel.resume.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await task
+        assert task.cancelled()
+        assert cancelled.value.args == ("stop",)
+        assert isinstance(cancelled.value.__cause__, PanelOpenRejectedError)
+        assert _CODE not in "".join(traceback.format_exception(cancelled.value))
+        assert panel.calls == (["Open"] if operation == "poll" else [_CAPS, "Open"])
+        assert not panel.writes
+        assert not panel.sdk.panel_session_pending(_DEVICE.device_id)
+
+        # A later accepted Open is still closed once, even if also cancelled.
+        panel.calls.clear()
+        panel.started.clear()
+        panel.resume.clear()
+        async with asyncio.timeout(3):
+            next_task = asyncio.create_task(panel.invoke("read_snapshot", code="0033"))
+            await panel.started.wait()
+            next_task.cancel()
+            panel.resume.set()
+            with pytest.raises(asyncio.CancelledError) as later:
+                await next_task
+        assert later.value.__cause__ is None
+        assert panel.calls == ["Open", "Close"]
+        assert not panel.sdk.panel_session_pending(_DEVICE.device_id)
+
+
+@pytest.mark.parametrize("stage", ["uncertain_open", "auth", "action", "close"])
+@_run
+async def test_cancelled_post_does_not_invent_open_refusal(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    async with _server(monkeypatch, "async") as panel:
+        assert isinstance(panel.sdk, AsyncArmMEClient)
+        if stage == "action":
+            panel.block = "AwayArm"
+            panel.replies["AwayArm"] = [{"Succeeded": False}]
+        elif stage == "close":
+            # Refuse the write before cancelling its Close: neither refusal
+            # is an Open refusal, and no post-write verification is needed.
+            panel.block = "Close"
+            panel.replies["AwayArm"] = [{"Succeeded": False}]
+            panel.replies["Close"] = [{"Succeeded": False}]
+        else:
+            panel.block = "Open"
+            panel.replies["Open"] = [web.Response(status=401 if stage == "auth" else 503)]
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(panel.invoke(mode="away"))
+            await panel.started.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            panel.resume.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await task
+        assert cancelled.value.__cause__ is None
+        assert panel.sdk.panel_session_pending(_DEVICE.device_id) == (
+            stage in ("uncertain_open", "close")
+        )
+        expected = [_CAPS, "Open"]
+        if stage in ("action", "close"):
+            expected.extend([_READ, "AwayArm", "Close"])
+        assert panel.calls == expected
+
+
 @_run
 async def test_cancellation_waits_for_command_before_close_and_poll(
     monkeypatch: pytest.MonkeyPatch,
