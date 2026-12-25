@@ -127,14 +127,18 @@ if device is None or not device.enabled or device.is_rest is not False:
     raise SystemExit("No eligible ArmME MQTT device found.")
 
 with closing(
-    watch_armme_panel(device, email=email, password=password, panel_code=getpass("Panel code: "))
+    watch_armme_panel(
+        device, email=email, password=password, panel_code=getpass("Panel code: ")
+    )
 ) as updates:
     for update in updates:
         state = update.snapshot
         if state is None:
             print("MQTT disconnected.")
             break
-        print(f"Reported so far: {len(state.partitions)} partitions, {len(state.zones)} zones.")
+        print(
+            f"Reported so far: {len(state.partitions)} partitions, {len(state.zones)} zones."
+        )
 ```
 
 Unlike an HTTPS snapshot, an MQTT update can contain **only some** of the
@@ -159,7 +163,9 @@ from my_panel_adapter import decode_panel_state  # Your feed's adapter.
 
 broker = MqttBroker("broker.example.com")
 with closing(
-    watch_mqtt_panel(broker, ("example/site/panel/state",), decode_panel_state, device_id=42)
+    watch_mqtt_panel(
+        broker, ("example/site/panel/state",), decode_panel_state, device_id=42
+    )
 ) as updates:
     for update in updates:
         print("Got a panel state." if update.available else "MQTT feed disconnected.")

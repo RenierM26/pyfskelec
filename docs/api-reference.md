@@ -467,7 +467,9 @@ Strings, integer flags, and non-boolean array elements are rejected.
 ```python
 from pyfskelec import ComStatus
 
-comm = ComStatus.from_json({"AcFail": False, "Inputs": [True, False], "SystemVoltage": 12.7})
+comm = ComStatus.from_json(
+    {"AcFail": False, "Inputs": [True, False], "SystemVoltage": 12.7}
+)
 assert comm.inputs == [True, False]
 assert comm.outputs == []
 assert comm.system_voltage == 12.7

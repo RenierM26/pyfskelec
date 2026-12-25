@@ -47,6 +47,7 @@ def authorized(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ArmMEClient, M
 def test_realtime_properties_are_fetched_without_a_panel_session(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Fetch communicator properties without opening a panel session."""
     client, send = authorized
     send.side_effect = [
         _reply(
@@ -93,23 +94,30 @@ def test_realtime_properties_are_fetched_without_a_panel_session(
 def test_missing_and_null_fields_are_unknown_but_false_is_preserved(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Preserve explicit false values while leaving absent readings unknown."""
     client, send = authorized
     send.side_effect = [
-        _reply({"SerialReady": False, "SS1": None, "VersionNumber": None, "NewField": True})
+        _reply(
+            {"SerialReady": False, "SS1": None, "VersionNumber": None, "NewField": True}
+        )
     ]
 
-    assert client.get_device_realtime_properties(_DEVICE_ID) == pyfskelec.DeviceRealtimeProperties(
-        serial_ready=False
-    )
+    assert client.get_device_realtime_properties(
+        _DEVICE_ID
+    ) == pyfskelec.DeviceRealtimeProperties(serial_ready=False)
 
 
 def test_known_null_field_in_a_partial_response(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Accept a partial response containing a known field set to null."""
     client, send = authorized
     send.side_effect = [_reply({"SS2": None})]
 
-    assert client.get_device_realtime_properties(_DEVICE_ID) == pyfskelec.DeviceRealtimeProperties()
+    assert (
+        client.get_device_realtime_properties(_DEVICE_ID)
+        == pyfskelec.DeviceRealtimeProperties()
+    )
 
 
 @pytest.mark.parametrize(
@@ -140,6 +148,7 @@ def test_known_null_field_in_a_partial_response(
 def test_malformed_realtime_responses_have_a_safe_sdk_error(
     authorized: tuple[ArmMEClient, Mock], payload: object
 ) -> None:
+    """Return a sanitized SDK error for malformed telemetry."""
     client, send = authorized
     send.side_effect = [_reply(payload)]
 
@@ -156,12 +165,18 @@ def test_malformed_realtime_responses_have_a_safe_sdk_error(
     [
         (_reply({"Message": _PRIVATE}, status=503), f"GET {_ROUTE} -> 503"),
         (_reply(f"<html>{_PRIVATE}</html>"), f"{_ROUTE} returned invalid JSON"),
-        (requests.Timeout(f"{_ROUTE}/{_DEVICE_ID} {_PRIVATE}"), f"GET {_ROUTE} -> transport error"),
+        (
+            requests.Timeout(f"{_ROUTE}/{_DEVICE_ID} {_PRIVATE}"),
+            f"GET {_ROUTE} -> transport error",
+        ),
     ],
 )
 def test_realtime_transport_errors_do_not_echo_response_or_device_id(
-    authorized: tuple[ArmMEClient, Mock], result: requests.Response | Exception, message: str
+    authorized: tuple[ArmMEClient, Mock],
+    result: requests.Response | Exception,
+    message: str,
 ) -> None:
+    """Redact the device ID and response from telemetry transport errors."""
     client, send = authorized
     send.side_effect = [result]
 

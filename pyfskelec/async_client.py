@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import json
 import math
 from time import monotonic
-from typing import Any, TypeVar
+from typing import Any
 
 from ._controls import (
     READ_DELAYS,
@@ -84,7 +84,12 @@ except ModuleNotFoundError as error:
         raise
     raise ImportError("Install pyfskelec[async] for native HTTPS polling") from None
 
-__all__ = ["AsyncArmMEClient", "MonitoringSnapshot", "PanelOpenNotSentError", "PanelSessionError"]
+__all__ = [
+    "AsyncArmMEClient",
+    "MonitoringSnapshot",
+    "PanelOpenNotSentError",
+    "PanelSessionError",
+]
 _CLOSE_DELAYS = (1, 2, 4, 8)
 
 
@@ -105,9 +110,6 @@ class _CloseNotSent(ArmMERequestError):
     """A transient failure acquiring a connection, before sending Close."""
 
 
-_T = TypeVar("_T")
-
-
 @dataclass(frozen=True)
 class MonitoringSnapshot(_PartitionView):
     """Compare reported values, not session IDs or the time of each poll."""
@@ -122,7 +124,7 @@ class MonitoringSnapshot(_PartitionView):
     communicator_cached: bool = field(compare=False)
 
 
-async def _settle(task: asyncio.Task[_T]) -> _T:
+async def _settle[T](task: asyncio.Task[T]) -> T:
     """Settle a dispatched panel POST before releasing the session on cancellation."""
     try:
         return await asyncio.shield(task)
@@ -190,7 +192,9 @@ class AsyncArmMEClient:
             # Give pool/socket acquisition a distinct, earlier deadline. Do not
             # let aiohttp round it up to the total timeout on longer requests.
             timeout = aiohttp.ClientTimeout(
-                total=timeout.total, connect=timeout.total * 0.9, ceil_threshold=math.inf
+                total=timeout.total,
+                connect=timeout.total * 0.9,
+                ceil_threshold=math.inf,
             )
         received = False
         failure: type[ArmMERequestError] = _TransportError
@@ -289,7 +293,9 @@ class AsyncArmMEClient:
                 if status == 200:
                     return data
                 if status != 401:
-                    raise ArmMERequestError(f"ArmME status request failed: HTTP {status}")
+                    raise ArmMERequestError(
+                        f"ArmME status request failed: HTTP {status}"
+                    )
             except ArmMERequestError:
                 if optional:
                     return None
@@ -308,7 +314,9 @@ class AsyncArmMEClient:
 
     async def get_device_by_id(self, device_id: int) -> DeviceSummary | None:
         """Select a configured panel during coordinator setup."""
-        return next((d for d in await self.list_devices() if d.device_id == device_id), None)
+        return next(
+            (d for d in await self.list_devices() if d.device_id == device_id), None
+        )
 
     async def _capability(self, device_id: int) -> DeviceCapability:
         data = await self._get(f"{_CAPABILITY}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
@@ -328,12 +336,18 @@ class AsyncArmMEClient:
             raise ArmMERequestError("Device properties unavailable")
         return _parse_panel_object(data, DeviceProperties.from_json, endpoint)
 
-    async def get_device_realtime_properties(self, device_id: int) -> DeviceRealtimeProperties:
+    async def get_device_realtime_properties(
+        self, device_id: int
+    ) -> DeviceRealtimeProperties:
         """Read communicator metadata without a panel code or open session."""
         data = await self._metadata(f"{_REALTIME_PROPERTIES}/{int(device_id)}")
-        return _parse_panel_object(data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES)
+        return _parse_panel_object(
+            data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES
+        )
 
-    async def _session_post(self, path: str, payload: dict[str, object]) -> tuple[int, object]:
+    async def _session_post(
+        self, path: str, payload: dict[str, object]
+    ) -> tuple[int, object]:
         try:
             if path == _CLOSE_CONNECTION:
                 # Backoff and all connection attempts share one request budget.
@@ -377,7 +391,9 @@ class AsyncArmMEClient:
         require_close(self._sessions.closed(device_id, status, data))
 
     @asynccontextmanager
-    async def _panel(self, device: DeviceSummary, code: str) -> AsyncIterator[DeviceOpenInfo]:
+    async def _panel(
+        self, device: DeviceSummary, code: str
+    ) -> AsyncIterator[DeviceOpenInfo]:
         self._sessions.check(device.device_id)
         with _before_open():
             await self._ensure_token()
@@ -392,7 +408,11 @@ class AsyncArmMEClient:
         finally:
             # A malformed optional field or cancellation after a confirmed open
             # still requires exactly one close, even before the first status read.
-            if opening.done() and not opening.cancelled() and opening.exception() is None:
+            if (
+                opening.done()
+                and not opening.cancelled()
+                and opening.exception() is None
+            ):
                 try:
                     await _settle(asyncio.create_task(self._close(device.device_id)))
                 except PanelSessionError:
@@ -400,19 +420,29 @@ class AsyncArmMEClient:
                     if not cancelled:
                         raise
 
-    async def _communicator(self, device: DeviceSummary, sid: str) -> tuple[ComStatus | None, bool]:
+    async def _communicator(
+        self, device: DeviceSummary, sid: str
+    ) -> tuple[ComStatus | None, bool]:
         cached = self._telemetry.get(device.device_id)
         if cached and monotonic() - cached[0] < self._interval:
             return deepcopy(cached[1]), True
         self._telemetry.pop(device.device_id, None)
-        path = communicator_path(device.device_type_id, device.device_id, DEFAULT_CLIENT_ID, sid)
+        path = communicator_path(
+            device.device_type_id, device.device_id, DEFAULT_CLIENT_ID, sid
+        )
         data = await self._get(path, optional=True)
         if (
             not isinstance(data, dict)
             or data.get("Succeeded", True) is not True
             or not any(
                 data.get(key) is not None
-                for key in ("AcFail", "Inputs", "Outputs", "SystemVoltage", "VersionNumber")
+                for key in (
+                    "AcFail",
+                    "Inputs",
+                    "Outputs",
+                    "SystemVoltage",
+                    "VersionNumber",
+                )
             )
         ):
             return None, False
@@ -433,7 +463,9 @@ class AsyncArmMEClient:
         stay_id: int = 1,
     ) -> PartitionStatus:
         """Set away, stay, sleep or disarm and return the confirmed partition state."""
-        result = await self._control(device, panel_code, PartitionCommand(partition, mode, stay_id))
+        result = await self._control(
+            device, panel_code, PartitionCommand(partition, mode, stay_id)
+        )
         assert isinstance(result, PartitionStatus)
         return result
 
@@ -447,7 +479,9 @@ class AsyncArmMEClient:
         partition: int = 1,
     ) -> ZoneStatus:
         """Set or remove one bypass and return the confirmed zone state."""
-        result = await self._control(device, panel_code, ZoneCommand(partition, zone, bypass))
+        result = await self._control(
+            device, panel_code, ZoneCommand(partition, zone, bypass)
+        )
         assert isinstance(result, ZoneStatus)
         return result
 
@@ -455,7 +489,9 @@ class AsyncArmMEClient:
         try:
             status, data = await self._send("POST", endpoint, payload=payload)
         except ArmMERequestError:
-            raise CommandUnconfirmedError("Command acknowledgement unavailable") from None
+            raise CommandUnconfirmedError(
+                "Command acknowledgement unavailable"
+            ) from None
         if status == 401:
             raise ArmMEAuthError("ArmME rejected the command credentials")
         if status != 200:
@@ -480,7 +516,9 @@ class AsyncArmMEClient:
                     return current
                 payload = command_payload(command, device, code, DEFAULT_CLIENT_ID, sid)
                 # Cancellation must not let Close overtake an in-flight command.
-                await _settle(asyncio.create_task(self._send_command(command.endpoint, payload)))
+                await _settle(
+                    asyncio.create_task(self._send_command(command.endpoint, payload))
+                )
                 for delay in READ_DELAYS:
                     if delay:
                         await asyncio.sleep(delay)
@@ -500,13 +538,21 @@ class AsyncArmMEClient:
             type(n) is not int or n < 1
             for n in (device.device_id, device.device_type_id, partition)
         ):
-            raise ValueError("Device ID, device type and partition must be positive integers")
+            raise ValueError(
+                "Device ID, device type and partition must be positive integers"
+            )
         if not valid_panel_code(panel_code):
             raise ValueError("panel_code must be a string of digits")
         async with self._lock:
             async with self._panel(device, panel_code) as info:
                 sid = new_session_id()
-                args = (device.device_type_id, device.device_id, panel_code, DEFAULT_CLIENT_ID, sid)
+                args = (
+                    device.device_type_id,
+                    device.device_id,
+                    panel_code,
+                    DEFAULT_CLIENT_ID,
+                    sid,
+                )
                 parts = _parse_panel_status(
                     await self._get(panel_status_path(*args)),
                     PartitionStatus.from_json,

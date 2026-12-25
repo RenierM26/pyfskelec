@@ -55,14 +55,18 @@ jobs:
           python-version: "3.14"
       - run: python -m pip install -e '.[test,lint,mqtt,async]'
       - run: python -m pip check
-      - name: Ruff
-        run: python -m ruff check .
-      - name: Formatting
-        run: python -m ruff format --check .
+      - name: Ruff lint and Home Assistant formatting
+        run: |
+          python -m ruff check .
+          python -m ruff format --check .
       - name: Codespell
         run: codespell pyfskelec tests scripts docs README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
-      - name: mypy
-        run: python -m mypy .
+      - name: Strict mypy (SDK, scripts and tests)
+        run: python -m mypy --strict .
+      - name: Check SDK attribute declarations (Pylint W0201)
+        run: >-
+          python -m pylint --disable=all --enable=attribute-defined-outside-init
+          pyfskelec scripts
       - name: Pyright
         run: python -m pyright pyfskelec
       - name: Audit Python dependencies

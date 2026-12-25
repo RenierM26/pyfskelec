@@ -16,6 +16,7 @@ _RUN_ID = "12345"
 
 @pytest.fixture
 def install_report() -> dict[str, Any]:
+    """Build a synthetic pip report for a clean wheel installation."""
     return {
         "version": "1",
         "environment": {"python_version": "3.14", "sys_platform": "linux"},
@@ -53,9 +54,14 @@ def install_report() -> dict[str, Any]:
 def test_snapshot_reports_only_resolved_runtime_dependencies(
     install_report: dict[str, Any],
 ) -> None:
+    """Include only resolved runtime packages and their dependency edges."""
     snapshot = build_snapshot(install_report, sha=_SHA, ref=_REF, run_id=_RUN_ID)
 
-    assert (snapshot["sha"], snapshot["ref"], snapshot["job"]["id"]) == (_SHA, _REF, _RUN_ID)
+    assert (snapshot["sha"], snapshot["ref"], snapshot["job"]["id"]) == (
+        _SHA,
+        _REF,
+        _RUN_ID,
+    )
     manifest = snapshot["manifests"]["pyfskelec-wheel"]
     assert "file" not in manifest
     requests = "pkg:pypi/requests@2.34.0"
@@ -79,6 +85,7 @@ def test_snapshot_reports_only_resolved_runtime_dependencies(
 
 
 def test_incomplete_install_report_is_rejected(install_report: dict[str, Any]) -> None:
+    """Reject a report missing a required dependency."""
     del install_report["install"][1]
 
     with pytest.raises(ValueError, match="missing a declared runtime dependency"):
@@ -86,13 +93,17 @@ def test_incomplete_install_report_is_rejected(install_report: dict[str, Any]) -
 
 
 def test_install_report_with_extras_is_rejected(install_report: dict[str, Any]) -> None:
+    """Refuse to report optional extras as default runtime dependencies."""
     install_report["install"][0]["requested_extras"] = ["test"]
 
     with pytest.raises(ValueError, match="installed without extras"):
         build_snapshot(install_report, sha=_SHA, ref=_REF, run_id=_RUN_ID)
 
 
-def test_wrong_install_report_schema_is_rejected(install_report: dict[str, Any]) -> None:
+def test_wrong_install_report_schema_is_rejected(
+    install_report: dict[str, Any],
+) -> None:
+    """Reject unknown pip report versions before reading package metadata."""
     install_report["version"] = "2"
 
     with pytest.raises(ValueError, match="Unsupported pip install report version"):

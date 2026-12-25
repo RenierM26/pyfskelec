@@ -10,6 +10,7 @@ import traceback
 from unittest.mock import Mock, call
 
 from paho.mqtt import client as mqtt
+from paho.mqtt.enums import MQTTErrorCode
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 import pytest
@@ -33,7 +34,9 @@ _ACTIVE = b"active"
 _POLL_LIMIT = 0.25
 _TOPIC = "test/panel/state"
 _OTHER = "test/panel/communicator"
-_BROKER = MqttBroker("broker.example.invalid", username="fixture-user", password="fixture-password")
+_BROKER = MqttBroker(
+    "broker.example.invalid", username="fixture-user", password="fixture-password"
+)
 
 
 def _decode(_topic: str, payload: bytes) -> PanelSnapshot | None:
@@ -54,6 +57,7 @@ def _decode(_topic: str, payload: bytes) -> PanelSnapshot | None:
 
 @pytest.fixture
 def broker_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Replace Paho with a broker client driven entirely by test callbacks."""
     client = Mock(spec=mqtt.Client)
     client.connect.return_value = mqtt.MQTT_ERR_SUCCESS
     client.publish.return_value.rc = mqtt.MQTT_ERR_SUCCESS
@@ -65,7 +69,11 @@ def broker_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
 def _connected(client: Mock, *, rejected: bool = False) -> None:
     reason = "Not authorized" if rejected else "Success"
     client.on_connect(
-        client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, reason), None
+        client,
+        None,
+        mqtt.ConnectFlags(False),
+        ReasonCode(PacketTypes.CONNACK, reason),
+        None,
     )
 
 
@@ -73,11 +81,17 @@ def _subscribed(
     client: Mock, *, rejected: bool = False, mid: int = 7, count: int = 1, qos: int = 1
 ) -> None:
     reason = "Unspecified error" if rejected else f"Granted QoS {qos}"
-    client.on_subscribe(client, None, mid, [ReasonCode(PacketTypes.SUBACK, reason)] * count, None)
+    client.on_subscribe(
+        client, None, mid, [ReasonCode(PacketTypes.SUBACK, reason)] * count, None
+    )
 
 
 def _message(
-    client: Mock, payload: bytes | bytearray, *, topic: str = _TOPIC, retained: bool = False
+    client: Mock,
+    payload: bytes | bytearray,
+    *,
+    topic: str = _TOPIC,
+    retained: bool = False,
 ) -> None:
     message = mqtt.MQTTMessage(topic=topic.encode())
     message.retain = retained
@@ -85,11 +99,11 @@ def _message(
     client.on_message(client, None, message)
 
 
-_MqttStep = Callable[[float], mqtt.MQTTErrorCode] | mqtt.MQTTErrorCode
+type _MqttStep = Callable[[float], MQTTErrorCode] | MQTTErrorCode
 
 
-def _step(action: Callable[[], None]) -> Callable[[float], mqtt.MQTTErrorCode]:
-    def step(timeout: float) -> mqtt.MQTTErrorCode:
+def _step(action: Callable[[], None]) -> Callable[[float], MQTTErrorCode]:
+    def step(timeout: float) -> MQTTErrorCode:
         assert 0 <= timeout <= _POLL_LIMIT
         action()
         return mqtt.MQTT_ERR_SUCCESS
@@ -100,7 +114,7 @@ def _step(action: Callable[[], None]) -> Callable[[float], mqtt.MQTTErrorCode]:
 def _drive(client: Mock, steps: Iterable[_MqttStep]) -> None:
     events = iter(steps)
 
-    def advance(*, timeout: float) -> mqtt.MQTTErrorCode:
+    def advance(*, timeout: float) -> MQTTErrorCode:
         event = next(events)
         return event(timeout) if callable(event) else event
 
@@ -108,6 +122,7 @@ def _drive(client: Mock, steps: Iterable[_MqttStep]) -> None:
 
 
 def test_mqtt_uses_tls_and_exact_topics_and_emits_changes(broker_client: Mock) -> None:
+    """Require TLS and exact topics and yield changes rather than duplicates."""
     _drive(
         broker_client,
         [
@@ -142,8 +157,12 @@ def test_mqtt_uses_tls_and_exact_topics_and_emits_changes(broker_client: Mock) -
     context = broker_client.tls_set_context.call_args.args[0]
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
     broker_client.tls_insecure_set.assert_not_called()
-    broker_client.connect.assert_called_once_with(_BROKER.host, _BROKER.port, keepalive=30)
-    broker_client.username_pw_set.assert_called_once_with("fixture-user", "fixture-password")
+    broker_client.connect.assert_called_once_with(
+        _BROKER.host, _BROKER.port, keepalive=30
+    )
+    broker_client.username_pw_set.assert_called_once_with(
+        "fixture-user", "fixture-password"
+    )
     broker_client.subscribe.assert_called_once_with([(_TOPIC, 1), (_OTHER, 1)])
     broker_client.publish.assert_not_called()
     assert "fixture-password" not in repr(_BROKER)
@@ -151,9 +170,18 @@ def test_mqtt_uses_tls_and_exact_topics_and_emits_changes(broker_client: Mock) -
 
 @pytest.mark.parametrize(
     "rejection",
-    ["connection", "subscription", "partial subscription", "subscribe call", "early loss"],
+    [
+        "connection",
+        "subscription",
+        "partial subscription",
+        "subscribe call",
+        "early loss",
+    ],
 )
-def test_mqtt_rejections_never_yield_panel_state(broker_client: Mock, rejection: str) -> None:
+def test_mqtt_rejections_never_yield_panel_state(
+    broker_client: Mock, rejection: str
+) -> None:
+    """Do not publish state when the broker rejects startup."""
     topics: tuple[str, ...] = (_TOPIC,)
     steps: list[_MqttStep] = [_step(lambda: _connected(broker_client))]
     if rejection == "connection":
@@ -167,7 +195,9 @@ def test_mqtt_rejections_never_yield_panel_state(broker_client: Mock, rejection:
             topics = (_TOPIC, _OTHER)
         steps += [
             _step(lambda: _message(broker_client, _ACTIVE)),
-            _step(lambda: _subscribed(broker_client, rejected=rejection == "subscription")),
+            _step(
+                lambda: _subscribed(broker_client, rejected=rejection == "subscription")
+            ),
         ]
     _drive(broker_client, steps)
 
@@ -179,7 +209,10 @@ def test_mqtt_rejections_never_yield_panel_state(broker_client: Mock, rejection:
 
 
 @pytest.mark.parametrize("payload", [_INVALID, _OTHER_DEVICE, _OTHER_PARTITION])
-def test_mqtt_rejects_invalid_or_misrouted_state(broker_client: Mock, payload: bytes) -> None:
+def test_mqtt_rejects_invalid_or_misrouted_state(
+    broker_client: Mock, payload: bytes
+) -> None:
+    """Reject malformed state and updates for a different target."""
     _drive(
         broker_client,
         [
@@ -201,6 +234,7 @@ def test_mqtt_rejects_invalid_or_misrouted_state(broker_client: Mock, payload: b
 def test_mqtt_times_out_without_confirmed_initial_state(
     broker_client: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Fail startup if the initial state never arrives."""
     clock = Mock(side_effect=[0, 0, 0, 0, 6])
     monkeypatch.setattr(panel_mqtt, "monotonic", clock)
     _drive(
@@ -213,12 +247,15 @@ def test_mqtt_times_out_without_confirmed_initial_state(
     )
 
     with pytest.raises(ArmMERequestError, match="Timed out"):
-        next(watch_mqtt_panel(_BROKER, (_TOPIC,), _decode, device_id=_DEVICE, timeout=5))
+        next(
+            watch_mqtt_panel(_BROKER, (_TOPIC,), _decode, device_id=_DEVICE, timeout=5)
+        )
 
     broker_client.disconnect.assert_called_once()
 
 
 def test_mqtt_does_not_echo_connection_errors(broker_client: Mock) -> None:
+    """Hide connection details when reporting broker failures."""
     broker_client.connect.side_effect = OSError("private fixture host and password")
 
     with pytest.raises(ArmMERequestError, match=r"MQTT.*connect") as error:
@@ -231,7 +268,10 @@ def test_mqtt_does_not_echo_connection_errors(broker_client: Mock) -> None:
 
 
 @pytest.mark.parametrize("close_generator", [False, True])
-def test_mqtt_cancel_and_close_clean_up(broker_client: Mock, close_generator: bool) -> None:
+def test_mqtt_cancel_and_close_clean_up(
+    broker_client: Mock, close_generator: bool
+) -> None:
+    """Release the connection on cancellation or explicit generator close."""
     _drive(
         broker_client,
         [
@@ -241,7 +281,9 @@ def test_mqtt_cancel_and_close_clean_up(broker_client: Mock, close_generator: bo
         ],
     )
     stop = Event()
-    watcher = watch_mqtt_panel(_BROKER, (_TOPIC,), _decode, device_id=_DEVICE, stop_event=stop)
+    watcher = watch_mqtt_panel(
+        _BROKER, (_TOPIC,), _decode, device_id=_DEVICE, stop_event=stop
+    )
     assert next(watcher).available
 
     if close_generator:
@@ -254,17 +296,23 @@ def test_mqtt_cancel_and_close_clean_up(broker_client: Mock, close_generator: bo
     broker_client.disconnect.assert_called_once()
 
 
-@pytest.mark.parametrize("topics", [(), ("",), ("test/#",), ("+/state",), (_TOPIC, _TOPIC)])
+@pytest.mark.parametrize(
+    "topics", [(), ("",), ("test/#",), ("+/state",), (_TOPIC, _TOPIC)]
+)
 def test_mqtt_rejects_empty_duplicate_or_broad_topics(
     broker_client: Mock, topics: tuple[str, ...]
 ) -> None:
+    """Reject missing, repeated or wildcard subscriptions before connecting."""
     with pytest.raises(ValueError, match="topics"):
         next(watch_mqtt_panel(_BROKER, topics, _decode, device_id=_DEVICE))
 
     broker_client.connect.assert_not_called()
 
 
-def test_mqtt_rejects_tls_context_without_hostname_verification(broker_client: Mock) -> None:
+def test_mqtt_rejects_tls_context_without_hostname_verification(
+    broker_client: Mock,
+) -> None:
+    """Require a TLS context that checks broker hostnames."""
     context = ssl.create_default_context()
     context.check_hostname = False
     config = MqttBroker("broker.example.invalid", tls_context=context)
@@ -275,11 +323,16 @@ def test_mqtt_rejects_tls_context_without_hostname_verification(broker_client: M
 
 
 def test_mqtt_respects_early_stop(broker_client: Mock) -> None:
+    """Skip the broker connection if the caller has already requested a stop."""
     stop = Event()
     stop.set()
 
     assert (
-        list(watch_mqtt_panel(_BROKER, (_TOPIC,), _decode, device_id=_DEVICE, stop_event=stop))
+        list(
+            watch_mqtt_panel(
+                _BROKER, (_TOPIC,), _decode, device_id=_DEVICE, stop_event=stop
+            )
+        )
         == []
     )
     broker_client.connect.assert_not_called()
@@ -288,6 +341,7 @@ def test_mqtt_respects_early_stop(broker_client: Mock) -> None:
 def test_mqtt_ignores_retained_state_by_default_and_does_not_repeat_idle(
     broker_client: Mock,
 ) -> None:
+    """Ignore stale retained state and avoid duplicate idle updates."""
     _drive(
         broker_client,
         [
@@ -309,6 +363,8 @@ def test_mqtt_ignores_retained_state_by_default_and_does_not_repeat_idle(
 
 
 def test_mqtt_decoder_receives_immutable_payload_bytes(broker_client: Mock) -> None:
+    """Pass immutable bytes to the caller's payload decoder."""
+
     def decode(topic: str, payload: bytes) -> PanelSnapshot | None:
         assert isinstance(payload, bytes)
         return _decode(topic, payload)
@@ -348,13 +404,18 @@ def _start(client: Mock, *, count: int = 3) -> list[_MqttStep]:
     ]
 
 
-def _frame(client: Mock, data: bytes, topic: str = "Panel", *, retained: bool = False) -> _MqttStep:
-    return _step(lambda: _message(client, data, topic=f"{_OUT}/{topic}", retained=retained))
+def _frame(
+    client: Mock, data: bytes, topic: str = "Panel", *, retained: bool = False
+) -> _MqttStep:
+    return _step(
+        lambda: _message(client, data, topic=f"{_OUT}/{topic}", retained=retained)
+    )
 
 
 def test_armme_secure_websocket_startup_and_sparse_changes(
     broker_client: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Establish secure WebSocket subscriptions and merge sparse panel updates."""
     factory = Mock(return_value=broker_client)
     monkeypatch.setattr(mqtt, "Client", factory)
     _drive(
@@ -366,20 +427,32 @@ def test_armme_secure_websocket_startup_and_sparse_changes(
             _step(broker_client.publish.assert_not_called),
             _step(lambda: _subscribed(broker_client, count=3, qos=0)),
             _frame(broker_client, _ZST, retained=True),
-            _step(lambda: _message(broker_client, _ZST, topic="Dev/ArmMe/v1/Out/987650/Panel")),
+            _step(
+                lambda: _message(
+                    broker_client, _ZST, topic="Dev/ArmMe/v1/Out/987650/Panel"
+                )
+            ),
             _frame(broker_client, _ZST, "Settings"),
             _frame(broker_client, b'{"CON":{"STA":true}}'),
-            _frame(broker_client, b'{"I2H":true,"O1A":false,"Z3A":true,"VIN":13500}', "Status"),
+            _frame(
+                broker_client,
+                b'{"I2H":true,"O1A":false,"Z3A":true,"VIN":13500}',
+                "Status",
+            ),
             _frame(broker_client, b'{"FWV":"1.2.3","IME":"private-sim"}', "Info"),
             _frame(broker_client, _PST),
             _frame(broker_client, _PST),
             _frame(broker_client, _ZST),
             _frame(broker_client, b'{"VIN":null,"I2H":false}', "Status"),
-            _frame(broker_client, b'{"ZST":[{"IND":5,"STA":0}],"PST":[{"IND":1,"STA":4}]}'),
+            _frame(
+                broker_client, b'{"ZST":[{"IND":5,"STA":0}],"PST":[{"IND":1,"STA":4}]}'
+            ),
             mqtt.MQTT_ERR_CONN_LOST,
         ],
     )
-    updates = watch_armme_panel(_ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN)
+    updates = watch_armme_panel(
+        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN
+    )
     first = next(updates).snapshot
     assert first is not None and first.device_id == _DEVICE
     assert first.zones == {} and set(first.partitions) == {2}
@@ -397,7 +470,9 @@ def test_armme_secure_websocket_startup_and_sparse_changes(
     assert second.communicator.inputs == {2: True}
     third = next(updates).snapshot
     assert third is not None and third.communicator.inputs == {2: False}
-    assert third.communicator.voltage == 13500 and second.communicator.inputs == {2: True}
+    assert third.communicator.voltage == 13500 and second.communicator.inputs == {
+        2: True
+    }
     fourth = next(updates).snapshot
     assert fourth is not None and not fourth.zones[5].is_active
     assert fourth.partitions[1].stay_armed1 and fourth.partitions[2].alarmed
@@ -412,12 +487,16 @@ def test_armme_secure_websocket_startup_and_sparse_changes(
     context = broker_client.tls_set_context.call_args.args[0]
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
     broker_client.username_pw_set.assert_called_once_with(_EMAIL, _PASSWORD)
-    broker_client.connect.assert_called_once_with("ingress.srnservices.net", 8084, keepalive=60)
+    broker_client.connect.assert_called_once_with(
+        "ingress.srnservices.net", 8084, keepalive=60
+    )
     broker_client.subscribe.assert_called_once_with(
         [(f"{_OUT}/Status", 0), (f"{_OUT}/Info", 0), (f"{_OUT}/Panel", 0)]
     )
     assert broker_client.publish.call_args_list == [
-        call(f"{_IN}/Panel", b'{"CON":{"ACT":true,"PIN":"001234"}}', qos=2, retain=False),
+        call(
+            f"{_IN}/Panel", b'{"CON":{"ACT":true,"PIN":"001234"}}', qos=2, retain=False
+        ),
         call(f"{_IN}/Panel", b'{"PST":{"REQ":true}}', qos=2, retain=False),
         call(f"{_IN}/Info", b'{"REQ":true}', qos=2, retain=False),
     ]
@@ -425,6 +504,7 @@ def test_armme_secure_websocket_startup_and_sparse_changes(
 
 
 def test_armme_communicator_only_never_opens_panel(broker_client: Mock) -> None:
+    """Read communicator data without starting a panel session."""
     _drive(
         broker_client,
         [
@@ -434,7 +514,9 @@ def test_armme_communicator_only_never_opens_panel(broker_client: Mock) -> None:
             _frame(broker_client, b'{"GSS":0,"WIC":false}', "Status"),
         ],
     )
-    watcher = watch_armme_panel(_ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=None)
+    watcher = watch_armme_panel(
+        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=None
+    )
     try:
         snapshot = next(watcher).snapshot
         assert snapshot is not None and not snapshot.partitions
@@ -442,7 +524,9 @@ def test_armme_communicator_only_never_opens_panel(broker_client: Mock) -> None:
         assert snapshot.communicator.gsm_signal_strength == 0
     finally:
         watcher.close()
-    broker_client.subscribe.assert_called_once_with([(f"{_OUT}/Status", 0), (f"{_OUT}/Info", 0)])
+    broker_client.subscribe.assert_called_once_with(
+        [(f"{_OUT}/Status", 0), (f"{_OUT}/Info", 0)]
+    )
     broker_client.publish.assert_called_once_with(
         f"{_IN}/Info", b'{"REQ":true}', qos=2, retain=False
     )
@@ -455,6 +539,7 @@ def test_armme_communicator_only_never_opens_panel(broker_client: Mock) -> None:
 def test_armme_terminal_failures_never_retry_or_echo_secrets(
     broker_client: Mock, rejection: str
 ) -> None:
+    """Stop on terminal broker errors without retrying or exposing credentials."""
     steps = _start(broker_client)
     if rejection == "broker":
         steps = [_step(lambda: _connected(broker_client, rejected=True))]
@@ -463,14 +548,22 @@ def test_armme_terminal_failures_never_retry_or_echo_secrets(
     elif rejection == "send":
         broker_client.publish.return_value.rc = mqtt.MQTT_ERR_NO_CONN
     elif rejection == "transport":
-        broker_client.publish.side_effect = OSError(f"{_EMAIL} {_PASSWORD} {_IN} {_PIN}")
+        broker_client.publish.side_effect = OSError(
+            f"{_EMAIL} {_PASSWORD} {_IN} {_PIN}"
+        )
     elif rejection == "panel":
-        steps.append(_frame(broker_client, b'{"CON":{"ERR":1},"PST":[{"IND":1,"STA":0}]}'))
+        steps.append(
+            _frame(broker_client, b'{"CON":{"ERR":1},"PST":[{"IND":1,"STA":0}]}')
+        )
     else:
         steps.append(_frame(broker_client, b'{"CON":{"STA":false}}'))
     _drive(broker_client, steps)
     watcher = watch_armme_panel(
-        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN, reconnect_delay=1
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        reconnect_delay=1,
     )
     with pytest.raises(ArmMERequestError, match="MQTT") as exc:
         next(watcher)
@@ -485,6 +578,7 @@ def test_armme_terminal_failures_never_retry_or_echo_secrets(
 
 
 def test_armme_reconnect_starts_fresh_after_loss(broker_client: Mock) -> None:
+    """Rebuild subscriptions and state after a lost connection."""
     _drive(
         broker_client,
         [
@@ -534,11 +628,14 @@ def test_armme_reconnect_starts_fresh_after_loss(broker_client: Mock) -> None:
 def test_armme_requires_an_explicit_mqtt_device(
     broker_client: Mock, change: dict[str, object]
 ) -> None:
+    """Require an explicitly identified MQTT device before connecting."""
     device = DeviceSummary.from_json(
         {"Enabled": True, "SerialNo": "123", "DeviceId": 1, "IsRest": False, **change}
     )
     with pytest.raises(ValueError, match="MQTT"):
-        next(watch_armme_panel(device, email=_EMAIL, password=_PASSWORD, panel_code=_PIN))
+        next(
+            watch_armme_panel(device, email=_EMAIL, password=_PASSWORD, panel_code=_PIN)
+        )
     broker_client.connect.assert_not_called()
     assert DeviceSummary.from_json({}).is_rest is None
 
@@ -546,6 +643,7 @@ def test_armme_requires_an_explicit_mqtt_device(
 def test_armme_waits_for_panel_data_even_after_connection(
     broker_client: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Wait for panel state after the broker connection succeeds."""
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(panel_mqtt, "monotonic", clock)
     _drive(
@@ -559,7 +657,12 @@ def test_armme_waits_for_panel_data_even_after_connection(
         ],
     )
     watcher = watch_armme_panel(
-        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN, timeout=5, reconnect_delay=2
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        timeout=5,
+        reconnect_delay=2,
     )
     with pytest.raises(ArmMERequestError, match="Timed out"):
         next(watcher)
@@ -571,6 +674,7 @@ def test_armme_waits_for_panel_data_even_after_connection(
 def test_armme_renews_panel_session_without_repeating_unchanged_state(
     broker_client: Mock, monkeypatch: pytest.MonkeyPatch, reply: bytes
 ) -> None:
+    """Renew the panel session without emitting unchanged state."""
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(panel_mqtt, "monotonic", clock)
     _drive(
@@ -586,7 +690,9 @@ def test_armme_renews_panel_session_without_repeating_unchanged_state(
             _frame(broker_client, b'{"PST":[{"IND":2,"STA":0}]}'),
         ],
     )
-    watcher = watch_armme_panel(_ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN)
+    watcher = watch_armme_panel(
+        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN
+    )
     try:
         assert next(watcher).available
         changed = next(watcher).snapshot
@@ -606,6 +712,7 @@ def test_armme_renews_panel_session_without_repeating_unchanged_state(
 def test_armme_renewal_needs_a_panel_reply_before_reusing_code(
     broker_client: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Require a panel response before reusing the code for renewal."""
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(panel_mqtt, "monotonic", clock)
     _drive(
@@ -621,7 +728,11 @@ def test_armme_renewal_needs_a_panel_reply_before_reusing_code(
         ],
     )
     watcher = watch_armme_panel(
-        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN, reconnect_delay=1
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        reconnect_delay=1,
     )
     assert next(watcher).available
     assert next(watcher).available
@@ -634,6 +745,7 @@ def test_armme_renewal_needs_a_panel_reply_before_reusing_code(
 
 @pytest.mark.parametrize("delay", [0, -1, float("nan"), float("inf")])
 def test_armme_no_invalid_reconnect_delay(broker_client: Mock, delay: float) -> None:
+    """Reject invalid reconnect delays before contacting the broker."""
     with pytest.raises(ValueError, match="reconnect delay"):
         next(
             watch_armme_panel(
@@ -648,7 +760,14 @@ def test_armme_no_invalid_reconnect_delay(broker_client: Mock, delay: float) -> 
 
 
 @pytest.mark.parametrize("code", ["", " 001234", "1/2", "\uff11\uff12\uff13"])
-def test_armme_does_not_send_invalid_panel_codes(broker_client: Mock, code: str) -> None:
+def test_armme_does_not_send_invalid_panel_codes(
+    broker_client: Mock, code: str
+) -> None:
+    """Block malformed panel codes before any transmission."""
     with pytest.raises(ValueError, match="panel code"):
-        next(watch_armme_panel(_ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=code))
+        next(
+            watch_armme_panel(
+                _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=code
+            )
+        )
     broker_client.connect.assert_not_called()

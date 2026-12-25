@@ -14,7 +14,11 @@ from pyfskelec import __main__ as cli
 
 _CODE = "fixture-code"
 _PASSWORD = "fixture-password"
-_ACCOUNT_REQUESTS = ["/Token", "/api/Account/Profile", "/api/mydevices/list/fixture-client"]
+_ACCOUNT_REQUESTS = [
+    "/Token",
+    "/api/Account/Profile",
+    "/api/mydevices/list/fixture-client",
+]
 _FIRST: dict[str, str | int] = {
     "DeviceId": 1,
     "DeviceTypeId": 1,
@@ -88,7 +92,10 @@ def _paths(transport: Mock) -> list[str]:
     ],
     ids=["help", "missing-arguments", "unknown-option"],
 )
-def test_argument_exit_does_not_contact_api(transport: Mock, args: list[str], status: int) -> None:
+def test_argument_exit_does_not_contact_api(
+    transport: Mock, args: list[str], status: int
+) -> None:
+    """Exit during argument handling without contacting the provider."""
     with pytest.raises(SystemExit) as exc:
         cli.main(args)
 
@@ -99,6 +106,7 @@ def test_argument_exit_does_not_contact_api(transport: Mock, args: list[str], st
 def test_prompts_for_password_and_handles_empty_account(
     transport: Mock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Prompt for a password and handle an account with no panels."""
     transport.side_effect = _discovery([])
     prompt = Mock(return_value=_PASSWORD)
     monkeypatch.setattr(cli, "getpass", prompt)
@@ -116,6 +124,7 @@ def test_prompts_for_password_and_handles_empty_account(
 def test_unknown_serial_returns_one_without_opening_a_session(
     transport: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Return exit code 1 for a missing serial without sending a PIN."""
     transport.side_effect = _discovery([_FIRST])
 
     assert cli.main(_args(serial="UNKNOWN")) == 1
@@ -127,6 +136,7 @@ def test_unknown_serial_returns_one_without_opening_a_session(
 def test_credential_rejection_returns_two_without_exposing_password(
     transport: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Return exit code 2 for refused credentials without printing them."""
     transport.side_effect = [
         _reply({"error": "invalid_grant", "error_description": _PASSWORD}, 400)
     ]
@@ -139,8 +149,11 @@ def test_credential_rejection_returns_two_without_exposing_password(
 
 
 def test_poll_error_returns_three_and_closes_selected_panel(
-    transport: Mock, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    transport: Mock,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Close the selected panel and return exit code 3 after a poll error."""
     transport.side_effect = [
         *_discovery([_FIRST, _SECOND]),
         _reply({"Succeeded": True}),
@@ -168,6 +181,7 @@ def test_poll_error_returns_three_and_closes_selected_panel(
 def test_poll_without_serial_uses_first_panel_and_closes_it(
     transport: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Poll the first panel when no serial is supplied and close it afterwards."""
     transport.side_effect = [
         *_discovery([_FIRST, _SECOND]),
         _reply({"Succeeded": True}),

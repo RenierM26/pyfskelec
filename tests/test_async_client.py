@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
 import json
 import traceback
-from typing import Any, ParamSpec
+from typing import Any
 from uuid import UUID
 
 import aiohttp
@@ -27,7 +27,6 @@ from pyfskelec import (
 from pyfskelec.async_client import AsyncArmMEClient, PanelSessionError
 from pyfskelec.const import DEFAULT_APP_VERSION, DEFAULT_CLIENT_ID
 
-_P = ParamSpec("_P")
 _CODE = "001234"
 _PASSWORD = "fixture-password"
 _DEVICE_ROW = {"DeviceId": 42, "DeviceTypeId": 7, "Enabled": True, "IsRest": True}
@@ -36,7 +35,10 @@ _POLL = ["Open", "PartitionStatusAll", "ZoneStatus", "ComStatus", "Close"]
 _DEFAULTS: dict[str, object] = {
     "Token": {"access_token": "fixture-token", "refresh_token": "fixture-refresh"},
     "list": [_DEVICE_ROW],
-    "GetDeviceProperties": {"DeviceId": 42, "DeviceConfig": '{"ZoneNames":{"1":"Gate"}}'},
+    "GetDeviceProperties": {
+        "DeviceId": 42,
+        "DeviceConfig": '{"ZoneNames":{"1":"Gate"}}',
+    },
     "GetDeviceRealtimeProperties": {"SS1": -65, "SerialReady": False},
     "Open": {"Succeeded": True, "SS1": -61, "SS2": 0},
     "PartitionStatusAll": [{"AwayArmed": False, "Alarmed": True}],
@@ -46,9 +48,9 @@ _DEFAULTS: dict[str, object] = {
 }
 
 
-def _run(test: Callable[_P, Coroutine[Any, Any, None]]) -> Callable[_P, None]:
+def _run[**P](test: Callable[P, Coroutine[Any, Any, None]]) -> Callable[P, None]:
     @wraps(test)
-    def run(*args: _P.args, **kwargs: _P.kwargs) -> None:
+    def run(*args: P.args, **kwargs: P.kwargs) -> None:
         asyncio.run(test(*args, **kwargs))
 
     return run
@@ -77,7 +79,9 @@ class _Cloud:
             form = await request.post()
             assert request.method == "POST" and form["client_id"] == DEFAULT_CLIENT_ID
             assert form["client_secret"]
-            self.grants.append((str(form["grant_type"]), str(form.get("refresh_token", ""))))
+            self.grants.append(
+                (str(form["grant_type"]), str(form.get("refresh_token", "")))
+            )
         elif name in ("Open", "Close"):
             assert request.method == "POST"
             self.posts.append(await request.json())
@@ -98,7 +102,7 @@ async def _server(
     monkeypatch: pytest.MonkeyPatch,
     *,
     interval: float = 0,
-    timeout: float = 3,
+    request_timeout: float = 3,
     login: bool = True,
 ) -> AsyncIterator[tuple[_Cloud, AsyncArmMEClient]]:
     cloud = _Cloud()
@@ -106,12 +110,20 @@ async def _server(
     app.router.add_route("*", "/{path:.*}", cloud.respond)
     async with (
         TestServer(app) as server,
-        aiohttp.ClientSession(headers={"User-Agent": "shared"}, raise_for_status=True) as session,
+        aiohttp.ClientSession(
+            headers={"User-Agent": "shared"}, raise_for_status=True
+        ) as session,
     ):
-        monkeypatch.setattr(async_client, "DEFAULT_BASE_URL", str(server.make_url("/")).rstrip("/"))
-        monkeypatch.setattr(async_client, "DEFAULT_CLIENT_SECRET", "fixture-client-secret")
+        monkeypatch.setattr(
+            async_client, "DEFAULT_BASE_URL", str(server.make_url("/")).rstrip("/")
+        )
+        monkeypatch.setattr(
+            async_client, "DEFAULT_CLIENT_SECRET", "fixture-client-secret"
+        )
         monkeypatch.setattr(async_client, "monotonic", lambda: cloud.now)
-        client = AsyncArmMEClient(session, timeout=timeout, communicator_interval=interval)
+        client = AsyncArmMEClient(
+            session, timeout=request_timeout, communicator_interval=interval
+        )
         try:
             if login:
                 await client.login_password("fixture-user", "fixture-password")
@@ -127,6 +139,7 @@ async def _server(
 async def test_unsent_open_releases_only_its_own_guard(
     monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
+    """Release an unsent Open without clearing another panel's session guard."""
     async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
         cloud.replies["Open"] = [web.Response(status=503)]
         other = replace(_DEVICE, device_id=43)
@@ -157,7 +170,9 @@ async def test_unsent_open_releases_only_its_own_guard(
                 with pytest.raises(PanelOpenNotSentError) as failure:
                     await poll
                 assert failure.value.__context__ is None
-                assert _PASSWORD not in "".join(traceback.format_exception(failure.value))
+                assert _PASSWORD not in "".join(
+                    traceback.format_exception(failure.value)
+                )
         assert not client.panel_session_pending(42)
         assert client.panel_session_pending(43)
         assert cloud.calls == ["Token", "Open"]
@@ -166,8 +181,11 @@ async def test_unsent_open_releases_only_its_own_guard(
 
 
 @_run
-async def test_connector_deadline_is_not_a_lost_open_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    async with _server(monkeypatch, timeout=0.25) as (cloud, client):
+async def test_connector_deadline_is_not_a_lost_open_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Distinguish connection timeout before delivery from a missing Open reply."""
+    async with _server(monkeypatch, request_timeout=0.25) as (cloud, client):
 
         async def stall(*args: Any, **kwargs: Any) -> None:
             await asyncio.Future[None]()
@@ -188,6 +206,7 @@ async def test_connector_deadline_is_not_a_lost_open_reply(monkeypatch: pytest.M
 async def test_close_only_retries_unsent_connections(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    """Retry Close only when the failed connection sent nothing."""
     original = aiohttp.BaseConnector.connect
     attempts = 0
 
@@ -196,14 +215,21 @@ async def test_close_only_retries_unsent_connections(
         if req.url.path.endswith("/Close"):
             attempts += 1
             if case == "tls":
-                raise aiohttp.ClientConnectorSSLError(req.connection_key, OSError(_PASSWORD))
+                raise aiohttp.ClientConnectorSSLError(
+                    req.connection_key, OSError(_PASSWORD)
+                )
             if case == "lost":
                 raise aiohttp.ServerDisconnectedError(_PASSWORD)
             if attempts < 3 or case == "exhausted":
-                raise aiohttp.ClientConnectorError(req.connection_key, OSError(_PASSWORD))
+                raise aiohttp.ClientConnectorError(
+                    req.connection_key, OSError(_PASSWORD)
+                )
         return await original(self, req, **kwargs)
 
-    async with _server(monkeypatch, timeout=0.4) as (cloud, client), asyncio.timeout(3):
+    async with (
+        _server(monkeypatch, request_timeout=0.4) as (cloud, client),
+        asyncio.timeout(3),
+    ):
         monkeypatch.setattr(aiohttp.BaseConnector, "connect", connect)
         if case != "deadline":
             monkeypatch.setattr(async_client, "_CLOSE_DELAYS", (0, 0))
@@ -226,7 +252,9 @@ async def test_close_only_retries_unsent_connections(
     "stage", ["refresh", "capability", "capability_refresh", "active", "metadata"]
 )
 @_run
-async def test_transport_failures_before_open(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+async def test_transport_failures_before_open(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
     """Only failed transaction preparation is evidence that Open was not sent."""
     async with _server(monkeypatch) as (cloud, client):
         original = aiohttp.BaseConnector.connect
@@ -249,13 +277,15 @@ async def test_transport_failures_before_open(monkeypatch: pytest.MonkeyPatch, s
 
         with monkeypatch.context() as patch:
             patch.setattr(aiohttp.BaseConnector, "connect", disconnect)
+            operation: Awaitable[object]
+            if stage == "metadata":
+                operation = client.get_device_capability(42)
+            elif stage in ("capability", "capability_refresh"):
+                operation = client.set_partition_mode(_DEVICE, _CODE, mode="away")
+            else:
+                operation = client.read_snapshot(_DEVICE, _CODE)
             with pytest.raises(ArmMERequestError) as failure:
-                if stage == "metadata":
-                    await client.get_device_capability(42)
-                elif stage in ("capability", "capability_refresh"):
-                    await client.set_partition_mode(_DEVICE, _CODE, mode="away")
-                else:
-                    await client.read_snapshot(_DEVICE, _CODE)
+                await operation
         assert isinstance(failure.value, PanelOpenNotSentError) is (
             stage not in ("active", "metadata")
         )
@@ -272,10 +302,13 @@ async def test_transport_failures_before_open(monkeypatch: pytest.MonkeyPatch, s
 
 @_run
 async def test_discovery_and_wire_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check discovery paths, authentication and decoded device metadata."""
     async with _server(monkeypatch) as (cloud, client):
         assert await client.get_device_by_id(42) == _DEVICE
         assert await client.get_device_by_id(99) is None
-        assert (await client.get_device_properties(42)).names.zone_names == {"1": "Gate"}
+        assert (await client.get_device_properties(42)).names.zone_names == {
+            "1": "Gate"
+        }
         assert (await client.get_device_realtime_properties(42)).serial_ready is False
         result = await client.read_snapshot(_DEVICE, _CODE, partition=2)
         assert (result.device_id, result.partition) == (42, 2)
@@ -318,6 +351,7 @@ async def test_discovery_and_wire_contract(monkeypatch: pytest.MonkeyPatch) -> N
 async def test_coordinator_poll_budget(
     monkeypatch: pytest.MonkeyPatch, interval: int, count: int
 ) -> None:
+    """Count the requests per poll with and without communicator caching."""
     async with _server(monkeypatch, interval=interval) as (cloud, client):
         samples = []
         for tick in range(10):
@@ -338,7 +372,10 @@ async def test_coordinator_poll_budget(
 
 
 @_run
-async def test_cache_isolated_by_device_and_login(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cache_isolated_by_device_and_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep telemetry caches separate across panels and account changes."""
     async with _server(monkeypatch, interval=300) as (cloud, client):
         first = await client.read_snapshot(_DEVICE, _CODE)
         assert first.communicator
@@ -348,7 +385,9 @@ async def test_cache_isolated_by_device_and_login(monkeypatch: pytest.MonkeyPatc
         ).communicator_cached
         again = await client.read_snapshot(_DEVICE, _CODE)
         assert (
-            again.communicator_cached and again.communicator and again.communicator.inputs == [True]
+            again.communicator_cached
+            and again.communicator
+            and again.communicator.inputs == [True]
         )
         again.communicator.inputs.clear()
         fresh = await client.read_snapshot(_DEVICE, _CODE)
@@ -359,12 +398,20 @@ async def test_cache_isolated_by_device_and_login(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize(
-    "bad", [503, {}, {"Succeeded": False}, {"Inputs": [1]}, {"Succeeded": "false", "AcFail": False}]
+    "bad",
+    [
+        503,
+        {},
+        {"Succeeded": False},
+        {"Inputs": [1]},
+        {"Succeeded": "false", "AcFail": False},
+    ],
 )
 @_run
 async def test_optional_telemetry_degrades_and_recovers(
     monkeypatch: pytest.MonkeyPatch, bad: object
 ) -> None:
+    """Allow a failed optional read to recover on a later poll."""
     async with _server(monkeypatch, interval=300) as (cloud, client):
         first = await client.read_snapshot(_DEVICE, _CODE)
         cloud.now = 300
@@ -393,9 +440,12 @@ async def test_optional_telemetry_degrades_and_recovers(
 async def test_read_failure_closes_before_next_poll(
     monkeypatch: pytest.MonkeyPatch, name: str, bad: object
 ) -> None:
+    """Finish closing a failed read before starting another session."""
     async with _server(monkeypatch) as (cloud, client):
         if bad == 302:
-            bad = web.Response(status=302, headers={"Location": "/api/AlarmSystem/ComStatus"})
+            bad = web.Response(
+                status=302, headers={"Location": "/api/AlarmSystem/ComStatus"}
+            )
         cloud.replies[name] = [bad]
         with pytest.raises(ArmMERequestError) as error:
             await client.read_snapshot(_DEVICE, _CODE)
@@ -421,6 +471,7 @@ async def test_read_failure_closes_before_next_poll(
 async def test_ambiguous_session_blocks_only_that_device(
     monkeypatch: pytest.MonkeyPatch, name: str, bad: object
 ) -> None:
+    """Block the affected device without disabling an independent panel."""
     async with _server(monkeypatch) as (cloud, client):
         if bad == "broken":
             bad = web.Response(text=f"failure {_CODE}")
@@ -439,8 +490,11 @@ async def test_ambiguous_session_blocks_only_that_device(
 
 @pytest.mark.parametrize("name", ["Open", "Close"])
 @_run
-async def test_timeout_blocks_reopen(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    async with _server(monkeypatch, timeout=0.25) as (cloud, client):
+async def test_timeout_blocks_reopen(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Prevent another Open after an ambiguous session timeout."""
+    async with _server(monkeypatch, request_timeout=0.25) as (cloud, client):
         cloud.pause_at = name
         with pytest.raises(PanelSessionError):
             await client.read_snapshot(_DEVICE, _CODE)
@@ -453,7 +507,10 @@ async def test_timeout_blocks_reopen(monkeypatch: pytest.MonkeyPatch, name: str)
 
 @pytest.mark.parametrize("name", ["Open", "ZoneStatus", "Close"])
 @_run
-async def test_cancellation_serializes_cleanup(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+async def test_cancellation_serializes_cleanup(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Wait for cleanup before allowing a queued transaction to begin."""
     async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
         cloud.pause_at = name
         first = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
@@ -475,7 +532,10 @@ async def test_cancellation_serializes_cleanup(monkeypatch: pytest.MonkeyPatch, 
 
 
 @_run
-async def test_cancel_with_failed_cleanup_preserves_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cancel_with_failed_cleanup_preserves_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the device blocked if a cancelled read cannot confirm cleanup."""
     async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
         cloud.pause_at = "Open"
         cloud.replies["Close"] = [{"Succeeded": False}]
@@ -491,7 +551,10 @@ async def test_cancel_with_failed_cleanup_preserves_guard(monkeypatch: pytest.Mo
 
 
 @_run
-async def test_refresh_early_and_retry_only_a_get(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_refresh_early_and_retry_only_a_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renew credentials before expiry and replay only a safe GET."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.now = 3570
         cloud.replies["Token"] = [{"access_token": "second"}, {"access_token": "third"}]
@@ -508,13 +571,23 @@ async def test_refresh_early_and_retry_only_a_get(monkeypatch: pytest.MonkeyPatc
             "ComStatus",
             "Close",
         ]
-        assert cloud.grants == [("password", ""), *(("refresh_token", "fixture-refresh"),) * 2]
-        assert cloud.auth == [None, None, *(["Bearer second"] * 3), None, *(["Bearer third"] * 3)]
+        assert cloud.grants == [
+            ("password", ""),
+            *(("refresh_token", "fixture-refresh"),) * 2,
+        ]
+        assert cloud.auth == [
+            None,
+            None,
+            *(["Bearer second"] * 3),
+            None,
+            *(["Bearer third"] * 3),
+        ]
         assert (await client.refresh()).access_token == "fixture-token"
 
 
 @_run
 async def test_rejections_do_not_replay_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not retry an Open following an explicit refusal."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["Open"] = [web.Response(status=401), {"Succeeded": False}]
         with pytest.raises(ArmMEAuthError):
@@ -525,16 +598,25 @@ async def test_rejections_do_not_replay_open(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @_run
-async def test_auth_error_not_treated_as_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_auth_error_not_treated_as_optional(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate authentication failures even on optional reads."""
     async with _server(monkeypatch) as (cloud, client):
-        cloud.replies["ComStatus"] = [web.Response(status=401), web.Response(status=401)]
+        cloud.replies["ComStatus"] = [
+            web.Response(status=401),
+            web.Response(status=401),
+        ]
         with pytest.raises(ArmMEAuthError):
             await client.read_snapshot(_DEVICE, _CODE)
         assert cloud.calls == ["Token", *_POLL[:-1], "Token", "ComStatus", "Close"]
 
 
 @_run
-async def test_refresh_failure_is_not_a_telemetry_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_refresh_failure_is_not_a_telemetry_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Treat a failed token renewal separately from missing telemetry."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["ComStatus"] = [web.Response(status=401)]
         cloud.replies["Token"] = [web.Response(status=503)]
@@ -547,6 +629,7 @@ async def test_refresh_failure_is_not_a_telemetry_outage(monkeypatch: pytest.Mon
 async def test_cleanup_error_takes_precedence_over_read_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Surface failed session cleanup even when the status read also failed."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["Open"] = [{"Succeeded": 1}]
         cloud.replies["PartitionStatusAll"] = [web.Response(status=503)]
@@ -562,6 +645,7 @@ async def test_cleanup_error_takes_precedence_over_read_failure(
 async def test_invalid_json_does_not_retain_private_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Exclude private response data from JSON errors and exception chains."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["ZoneStatus"] = [web.Response(text=f"private {_CODE}")]
         with pytest.raises(ArmMERequestError) as error:
@@ -575,6 +659,7 @@ async def test_invalid_json_does_not_retain_private_response(
 async def test_failed_metadata_is_not_an_empty_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Distinguish failed metadata requests from valid empty settings."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["GetDeviceProperties"] = [{"Succeeded": False}]
         with pytest.raises(ArmMERequestError):
@@ -584,6 +669,7 @@ async def test_failed_metadata_is_not_an_empty_configuration(
 
 @_run
 async def test_missing_or_rejected_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report missing and rejected credentials without disclosing them."""
     async with _server(monkeypatch, login=False) as (cloud, client):
         with pytest.raises(ArmMEAuthError):
             await client.read_snapshot(_DEVICE, _CODE)
@@ -591,7 +677,8 @@ async def test_missing_or_rejected_credentials(monkeypatch: pytest.MonkeyPatch) 
             await client.refresh()
         cloud.replies["Token"] = [
             web.json_response(
-                {"error": "invalid_grant", "error_description": "fixture-password"}, status=400
+                {"error": "invalid_grant", "error_description": "fixture-password"},
+                status=400,
             ),
             web.Response(status=401),
             {"access_token": "bad token"},
@@ -605,6 +692,7 @@ async def test_missing_or_rejected_credentials(monkeypatch: pytest.MonkeyPatch) 
 
 @_run
 async def test_invalid_inputs_do_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject invalid snapshot arguments before opening the panel."""
     async with _server(monkeypatch) as (cloud, client):
         for bad in ("", "test/123", "\uff11\uff12", " 123"):
             with pytest.raises(ValueError, match="digits"):
@@ -640,18 +728,26 @@ async def test_invalid_inputs_do_not_open(monkeypatch: pytest.MonkeyPatch) -> No
 async def test_invalid_zone_rows_close_without_publishing(
     monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]
 ) -> None:
+    """Close the session without returning malformed zone data."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["ZoneStatus"] = [
             [dict(row, IsActive=True, Bypassed=True, Tamper=True) for row in rows]
         ]
         with pytest.raises(ArmMERequestError, match=r"zone ordering|Zone status"):
             await client.read_snapshot(_DEVICE, _CODE)
-        assert cloud.calls == ["Token", "Open", "PartitionStatusAll", "ZoneStatus", "Close"]
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "Close",
+        ]
         assert not client.panel_session_pending(_DEVICE.device_id)
 
 
 @_run
 async def test_ordered_and_legacy_zone_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept correctly ordered rows with or without explicit zone IDs."""
     async with _server(monkeypatch) as (cloud, client):
         cloud.replies["ZoneStatus"] = [
             [
@@ -671,6 +767,7 @@ async def test_ordered_and_legacy_zone_rows(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_session_guard_after_cancelled_close(
     monkeypatch: pytest.MonkeyPatch, success: bool
 ) -> None:
+    """Preserve session safety when the caller cancels during Close."""
     async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
         cloud.pause_at = "Close"
         cloud.replies["Close"] = [{"Succeeded": success}]

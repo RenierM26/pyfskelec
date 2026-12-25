@@ -4,6 +4,9 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Ship inline type information with a `py.typed` marker. CI now checks the
+  SDK, scripts and tests with strict mypy and the integration's Ruff
+  conventions while retaining Python 3.13 support.
 - Validate all optional label maps independently. Malformed fields are listed
   in `DeviceConfigNames.invalid_fields`; missing labels still support numeric
   fallback. Pass `serial_no=` to `names_for` to discard conflicting labels.

@@ -19,10 +19,25 @@ python -m pip check
 python -m ruff check .
 python -m ruff format --check .
 codespell pyfskelec tests scripts docs README.md CHANGELOG.md CONTRIBUTING.md pyproject.toml .github
-python -m mypy .
+python -m mypy --strict .
+python -m pylint --disable=all --enable=attribute-defined-outside-init pyfskelec scripts
 python -m pyright pyfskelec
 python -m pip_audit --progress-spinner off --skip-editable
 ```
+
+Run the checks from the repository root. Strict mypy covers the SDK,
+scripts and tests, including test helpers and fixtures. Running
+`python -m mypy` without arguments checks those three directories.
+Keep all function signatures annotated and declare attributes on the
+class or in `__init__` (Pylint W0201). CI also checks that the installed
+wheel contains `pyfskelec/py.typed` so downstream type checkers can use
+the inline annotations.
+
+Ruff uses the integration's 88-column formatting and import ordering,
+targeting the SDK's minimum Python 3.13. Run `python -m ruff check --select I --fix .`
+and `python -m ruff format .` to apply them. Document what each test
+checks and keep a single operation inside each `pytest.raises` block
+so a setup error cannot pass the test.
 
 The test suite uses synthetic API responses. It does not need a cloud
 account, a running Home Assistant instance, or an actual panel. Add a
