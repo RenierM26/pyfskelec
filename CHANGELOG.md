@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.5](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.5) — 2026-12-25
+
 - Report async transport failures during token renewal or capability lookup
   before a panel transaction as `PanelOpenNotSentError`. Errors after Open
   retain their normal handling; no command is retried.
