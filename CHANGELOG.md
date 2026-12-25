@@ -4,6 +4,16 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.4](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.4) — 2026-12-25
+
+- Distinguish an Open that never connected (`PanelOpenNotSentError`) from a
+  refused code and a missing reply. Allow the next scheduled read, including
+  after a cancelled attempt, without clearing uncertain sessions.
+- In the async client, retry only connection acquisition for Close, within the
+  original timeout. Never replay an alarm action or an ambiguous POST.
+- Share `valid_panel_code`, `control_blocked_reason`, `bypass_blocked_reason`
+  and `DeviceProperties.names_for(device_id)` with integrations.
+
 ## [0.3.3](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.3) — 2026-12-24
 
 - Preserve an explicit Open refusal that settles during async cancellation

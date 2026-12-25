@@ -16,7 +16,7 @@ see [async HTTPS monitoring](#async-https-monitoring).
 | `list_devices()` | `list[DeviceSummary]` for the account |
 | `get_device_by_id(device_id)`, `get_device_by_serial(serial_no)` | Matching `DeviceSummary` or `None` |
 | `get_device_capability(device_id)` | `DeviceCapability` |
-| `get_device_properties(device_id)` | `DeviceProperties`, including configured names in `.names` |
+| `get_device_properties(device_id)` | `DeviceProperties`, use `.names_for(device_id)` for labels (empty on ID mismatch) |
 | `get_device_realtime_properties(device_id)` | [`DeviceRealtimeProperties`](#devicerealtimeproperties); no panel code or session required |
 | `get_company_info_for_device(device_id)` | `CompanyInfo` |
 | `get_account_profile()` | `AccountProfile` |
@@ -142,7 +142,12 @@ each request, not the whole poll. There is no background task or timer.
   and `refresh()`. Authentication and panel transactions are serialized.
   When possible, expiring credentials are refreshed before a transaction.
   A GET rejected with HTTP 401 can be retried once after refresh. The
-  client never replays a panel open or close.
+  client never replays a dispatched Open or Close. For these POSTs the
+  connection deadline is 90% of the total timeout to distinguish waiting
+  for a connection from waiting for a reply. Only a transient failure to
+  connect for Close allows further socket attempts, after 1, 2, 4 and 8
+  seconds, all within the original timeout. TLS validation failures,
+  ambiguous timeouts and HTTP errors do not trigger these retries.
 - Await `read_snapshot(device, panel_code, *, partition=1)` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads all partitions and the selected partition's zones, optionally reads
@@ -156,7 +161,7 @@ each request, not the whole poll. There is no background task or timer.
   drops expired data. The next poll tries again. Authentication failures,
   failed partition or zone reads and unconfirmed cleanup fail the poll.
 - Cancellation waits for in-flight open and close requests. A confirmed open
-  receives one close attempt, even on cancellation or a parsing error.
+  gets one logical Close, even on cancellation or a parsing error.
   If an open or close is uncertain, `PanelSessionError` (a subclass of
   `ArmMERequestError`) blocks further opens for that device on this client.
   Cancellation still propagates. If Open explicitly refuses the request
@@ -164,6 +169,9 @@ each request, not the whole poll. There is no background task or timer.
   a `PanelOpenRejectedError` as its `__cause__`. Catch cancellation around
   the SDK call itself, check that cause and re-raise. It applies only to
   the attempted code on that transaction, not a later call or a refused write.
+  A confirmed failure to connect for Open likewise preserves a
+  `PanelOpenNotSentError` cause. Never infer non-delivery from a
+  cancellation or a generic network error alone.
   After awaiting the transaction (including cancellation), call
   `client.panel_session_pending(device.device_id)` to
   check for a remaining guard without network I/O. It also returns true
@@ -195,6 +203,13 @@ number must be listed. The marker is **not** a command target. Always pass
 a positive partition within the advertised count. The SDK preserves roles;
 the panel still decides whether the account and code are authorized.
 
+Before offering controls, consumers can import `control_blocked_reason(device,
+capability, partition)` and `bypass_blocked_reason(capability)` from `pyfskelec`.
+They return a non-sensitive reason string or `None`. The latter only checks
+zone capabilities: check the former too. This does not replace live status
+or the verified write checks. `valid_panel_code(code)` checks ASCII digit
+format, **not** authorization.
+
 Status lists are interpreted
 in panel order, starting at 1. The client reads the target first and skips
 the write if the requested state is already confirmed. Arming is refused
@@ -209,6 +224,11 @@ Only a matching status and confirmed session close result in a return value.
 The existing synchronous low-level actions still return acknowledgements,
 not verified state. Avoid HTTP middleware that retries POST requests.
 
+- `PanelOpenNotSentError` (an `ArmMERequestError` subclass) means the
+  transport could not acquire a connection for Open. The synchronous
+  client recognizes only Requests' `ConnectTimeout`; the async client
+  recognizes aiohttp connector and connection-timeout errors. A later
+  scheduled read is safe. Do not automatically retry the user's command.
 - `PanelOpenRejectedError` (a `CommandRejectedError` subclass, importable from
   `pyfskelec`) indicates an explicit negative Open acknowledgement during a
   snapshot or verified control. No action was sent. Check the panel code and
@@ -217,7 +237,7 @@ not verified state. Avoid HTTP middleware that retries POST requests.
   rejection. `CommandUnconfirmedError` means the write may have taken effect:
   check current status before deciding what to do. **Do not replay the command.**
 - `PanelSessionError` means the session may still be open. This blocks further
-  opens on that client for the device. All three exceptions derive from
+  opens on that client for the device. These exceptions derive from
   `ArmMERequestError` and are exported from `pyfskelec`.
 - Cancellation of an async command waits for a dispatched POST and session
   cleanup. It does not roll back the action. Reconcile state on the next

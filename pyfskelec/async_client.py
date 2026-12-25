@@ -21,6 +21,7 @@ from ._controls import (
     check_capability,
     command_payload,
     status_path,
+    valid_panel_code,
     validate_target,
 )
 from ._protocol import (
@@ -58,6 +59,7 @@ from .exceptions import (
     ArmMEError,
     ArmMERequestError,
     CommandUnconfirmedError,
+    PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
 )
@@ -82,7 +84,14 @@ except ModuleNotFoundError as error:
         raise
     raise ImportError("Install pyfskelec[async] for native HTTPS polling") from None
 
-__all__ = ["AsyncArmMEClient", "MonitoringSnapshot", "PanelSessionError"]
+__all__ = ["AsyncArmMEClient", "MonitoringSnapshot", "PanelOpenNotSentError", "PanelSessionError"]
+_CLOSE_DELAYS = (1, 2, 4, 8)
+
+
+class _CloseNotSent(ArmMERequestError):
+    """A transient failure acquiring a connection, before sending Close."""
+
+
 _T = TypeVar("_T")
 
 
@@ -109,10 +118,9 @@ async def _settle(task: asyncio.Task[_T]) -> _T:
             with suppress(asyncio.CancelledError, ArmMEError):
                 await asyncio.shield(task)
         if not task.cancelled():
-            # Only a definite Open refusal invalidates the attempted credentials.
-            # Keep it local to this cancellation, not on the shared client.
+            # Preserve a definite Open outcome on this cancellation only.
             failure = task.exception()
-            if isinstance(failure, PanelOpenRejectedError):
+            if isinstance(failure, (PanelOpenRejectedError, PanelOpenNotSentError)):
                 raise cancelled from failure
         raise
 
@@ -163,6 +171,16 @@ class AsyncArmMEClient:
             if self._token is None:
                 raise ArmMEAuthError("Not authenticated")
             headers["Authorization"] = f"Bearer {self._token.access_token}"
+        timeout = self._timeout
+        if path in (_OPEN_CONNECTION, _CLOSE_CONNECTION) and timeout.total is not None:
+            # A total timeout alone cannot tell us whether a POST was sent.
+            # Give pool/socket acquisition a distinct, earlier deadline. Do not
+            # let aiohttp round it up to the total timeout on longer requests.
+            timeout = aiohttp.ClientTimeout(
+                total=timeout.total, connect=timeout.total * 0.9, ceil_threshold=math.inf
+            )
+        received = False
+        failure: type[ArmMERequestError] = ArmMERequestError
         try:
             async with self._session.request(
                 method,
@@ -172,12 +190,25 @@ class AsyncArmMEClient:
                 json=payload,
                 allow_redirects=False,
                 raise_for_status=False,
-                timeout=self._timeout,
+                timeout=timeout,
             ) as response:
+                received = True
                 status = response.status
                 if status != 200 and not (form is not None and status == 400):
                     return status, None
                 body = await response.read()
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as err:
+            # Only connector-specific failures before a response are conclusive.
+            # Never retry TLS validation errors, HTTP errors or lost replies.
+            if not received and method == "POST" and path == _OPEN_CONNECTION:
+                failure = PanelOpenNotSentError
+            elif (
+                not received
+                and method == "POST"
+                and path == _CLOSE_CONNECTION
+                and not isinstance(err, aiohttp.ClientSSLError)
+            ):
+                failure = _CloseNotSent
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
             pass
         else:
@@ -187,7 +218,7 @@ class AsyncArmMEClient:
                 pass
             raise ArmMERequestError("Invalid ArmME JSON response")
         # Keep URLs, PINs and response bodies out of the exception chain.
-        raise ArmMERequestError("ArmME HTTPS request failed")
+        raise failure("ArmME HTTPS request failed")
 
     async def _authenticate(self, form: dict[str, str]) -> TokenBundle:
         form.update(client_id=DEFAULT_CLIENT_ID, client_secret=DEFAULT_CLIENT_SECRET)
@@ -289,22 +320,36 @@ class AsyncArmMEClient:
 
     async def _session_post(self, path: str, payload: dict[str, object]) -> tuple[int, object]:
         try:
+            if path == _CLOSE_CONNECTION:
+                # Backoff and all connection attempts share one request budget.
+                async with asyncio.timeout(self._timeout.total):
+                    for delay in _CLOSE_DELAYS:
+                        try:
+                            return await self._send("POST", path, payload=payload)
+                        except _CloseNotSent:
+                            await asyncio.sleep(delay)
+                    return await self._send("POST", path, payload=payload)
             return await self._send("POST", path, payload=payload)
-        except ArmMERequestError:
-            raise PanelSessionError(f"{path} not confirmed") from None
+        except PanelOpenNotSentError:
+            raise
+        except (ArmMERequestError, TimeoutError):
+            pass
+        raise PanelSessionError(f"{path} not confirmed")
 
     async def _open(self, device: DeviceSummary, code: str) -> dict[str, Any]:
-        self._sessions.begin(device.device_id)
-        status, data = await self._session_post(
-            _OPEN_CONNECTION,
-            open_payload(
-                device.device_id,
-                device.device_type_id,
-                code,
-                DEFAULT_CLIENT_ID,
-                DEFAULT_APP_VERSION,
-            ),
+        payload = open_payload(
+            device.device_id,
+            device.device_type_id,
+            code,
+            DEFAULT_CLIENT_ID,
+            DEFAULT_APP_VERSION,
         )
+        self._sessions.begin(device.device_id)
+        try:
+            status, data = await self._session_post(_OPEN_CONNECTION, payload)
+        except PanelOpenNotSentError:
+            self._sessions.open_not_sent(device.device_id)
+            raise
         reply = self._sessions.opened(device.device_id, status, data)
         require_open(reply["Succeeded"])
         return reply
@@ -439,11 +484,7 @@ class AsyncArmMEClient:
             for n in (device.device_id, device.device_type_id, partition)
         ):
             raise ValueError("Device ID, device type and partition must be positive integers")
-        if (
-            not isinstance(panel_code, str)
-            or not panel_code.isascii()
-            or not panel_code.isdecimal()
-        ):
+        if not valid_panel_code(panel_code):
             raise ValueError("panel_code must be a string of digits")
         async with self._lock:
             async with self._panel(device, panel_code) as info:

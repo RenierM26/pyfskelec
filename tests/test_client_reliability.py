@@ -17,6 +17,8 @@ from pyfskelec import (
     ArmMEClient,
     ArmMERequestError,
     DeviceSummary,
+    PanelOpenNotSentError,
+    PanelSessionError,
     PartitionStatus,
     ZoneStatus,
 )
@@ -63,6 +65,30 @@ def authorized(transport: tuple[ArmMEClient, Mock]) -> tuple[ArmMEClient, Mock]:
 
 def _assert_no_credential(error: Exception) -> None:
     assert _SECRET not in "".join(traceback.format_exception(error))
+
+
+def test_only_connect_timeout_proves_open_was_unsent(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    client, request = authorized
+    request.side_effect = [
+        requests.ConnectTimeout(_SECRET),
+        _reply({"Succeeded": True}),
+        _reply({"Succeeded": True}),
+        requests.ReadTimeout(_SECRET),
+    ]
+    with pytest.raises(PanelOpenNotSentError) as failure:
+        client.start_session(_DEVICE, "0001")
+    _assert_no_credential(failure.value)
+    assert failure.value.__context__ is None
+    assert _operations(request) == ["Open"]
+    with client.panel_session(_DEVICE, "0001"):
+        pass
+    with pytest.raises(PanelSessionError):
+        client.start_session(_DEVICE, "0001")
+    with pytest.raises(PanelSessionError, match="refusing"):
+        client.start_session(_DEVICE, "0001")
+    assert _operations(request) == ["Open", "Open", "Close", "Open"]
 
 
 @pytest.mark.parametrize("refresh", [False, True], ids=["login", "refresh"])

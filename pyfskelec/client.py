@@ -78,6 +78,7 @@ from .exceptions import (
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
+    PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
 )
@@ -138,6 +139,7 @@ __all__ = [
     "Iterable",
     "Iterator",
     "OperationResult",
+    "PanelOpenNotSentError",
     "PanelOpenRejectedError",
     "PanelSessionError",
     "PanelSnapshot",
@@ -330,10 +332,20 @@ class ArmMEClient:
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         try:
             return self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
-        except requests.RequestException:
+        except requests.RequestException as err:
             endpoint = _panel_endpoint(path)
             if endpoint is None:
                 raise
+            # Requests explicitly guarantees ConnectTimeout is safe to retry.
+            # A generic ConnectionError can also mean the reply was lost.
+            unsent = (
+                method == "POST"
+                and path == _OPEN_CONNECTION
+                and kwargs.get("allow_redirects") is False
+                and isinstance(err, requests.ConnectTimeout)
+            )
+        if unsent:
+            raise PanelOpenNotSentError("Panel Open could not connect")
         # Requests exceptions can contain the original URL. Do not chain them.
         raise ArmMERequestError(f"{method.upper()} {endpoint} -> transport error")
 
@@ -536,7 +548,11 @@ class ArmMEClient:
             self._sessions.check(device_id)
             self._ensure_token()
             self._sessions.begin(device_id)
-            status, data = self._session_post(_OPEN_CONNECTION, payload)
+            try:
+                status, data = self._session_post(_OPEN_CONNECTION, payload)
+            except PanelOpenNotSentError:
+                self._sessions.open_not_sent(device_id)
+                raise
             reply = self._sessions.opened(device_id, status, data)
             try:
                 return parse_open_info(reply, panel_code)
@@ -554,6 +570,8 @@ class ArmMEClient:
             if response.status_code != 200:
                 return response.status_code, None
             return 200, response.json()
+        except PanelOpenNotSentError:
+            raise
         except (ArmMERequestError, requests.RequestException, ValueError, RecursionError):
             pass
         raise PanelSessionError(f"{path} not confirmed")

@@ -1,8 +1,8 @@
 """Per-client panel session rules shared by the two HTTP transports.
 
 The caller serializes transactions. Mark a device before dispatching Open,
-not after parsing optional metadata. Only a definite refusal or a confirmed
-Close makes another Open safe.
+not after parsing optional metadata. Another Open requires proof of non-delivery,
+a definite refusal or a confirmed Close.
 """
 
 from __future__ import annotations
@@ -33,6 +33,10 @@ class PanelSessions:
     def begin(self, device_id: int) -> None:
         self.check(device_id)
         self._pending.add(device_id)
+
+    def open_not_sent(self, device_id: int) -> None:
+        """Undo begin only when the transport proved Open never connected."""
+        self._pending.discard(device_id)
 
     def pending(self, device_id: int) -> bool:
         return device_id in self._pending
