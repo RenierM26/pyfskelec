@@ -222,6 +222,54 @@ async def test_close_only_retries_unsent_connections(
         assert attempts == (3 if case in ("recover", "exhausted") else 1)
 
 
+@pytest.mark.parametrize(
+    "stage", ["refresh", "capability", "capability_refresh", "active", "metadata"]
+)
+@_run
+async def test_transport_failures_before_open(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    """Only failed transaction preparation is evidence that Open was not sent."""
+    async with _server(monkeypatch) as (cloud, client):
+        original = aiohttp.BaseConnector.connect
+        endpoint = {
+            "refresh": "Token",
+            "capability": "GetDeviceCapability",
+            "capability_refresh": "Token",
+            "active": "ZoneStatus",
+            "metadata": "GetDeviceCapability",
+        }[stage]
+        if stage == "refresh":
+            cloud.now += 3601
+        if stage == "capability_refresh":
+            cloud.replies["GetDeviceCapability"] = [web.Response(status=401)]
+
+        async def disconnect(self: Any, req: Any, **kwargs: Any) -> Any:
+            if endpoint in req.url.path.split("/"):
+                raise aiohttp.ServerDisconnectedError(_PASSWORD)
+            return await original(self, req, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(aiohttp.BaseConnector, "connect", disconnect)
+            with pytest.raises(ArmMERequestError) as failure:
+                if stage == "metadata":
+                    await client.get_device_capability(42)
+                elif stage in ("capability", "capability_refresh"):
+                    await client.set_partition_mode(_DEVICE, _CODE, mode="away")
+                else:
+                    await client.read_snapshot(_DEVICE, _CODE)
+        assert isinstance(failure.value, PanelOpenNotSentError) is (
+            stage not in ("active", "metadata")
+        )
+        assert _PASSWORD not in "".join(traceback.format_exception(failure.value))
+        assert not client.panel_session_pending(42)
+        assert cloud.calls == {
+            "active": ["Token", "Open", "PartitionStatusAll", "Close"],
+            "capability_refresh": ["Token", "GetDeviceCapability"],
+        }.get(stage, ["Token"])
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls[-len(_POLL) :] == _POLL
+        assert "AwayArm" not in cloud.calls
+
+
 @_run
 async def test_discovery_and_wire_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _server(monkeypatch) as (cloud, client):

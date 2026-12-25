@@ -16,7 +16,7 @@ class ArmMERequestError(ArmMEError):
 
 
 class PanelOpenNotSentError(ArmMERequestError):
-    """Open could not connect. A later read is safe; never queue a command."""
+    """Open was not sent. A later read is safe; never queue a command."""
 
 
 class PanelSessionError(ArmMERequestError):
