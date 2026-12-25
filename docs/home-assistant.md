@@ -53,7 +53,7 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
   unavailable. Keep the current partition, zone and SIM readings. Never
   convert missing data to a healthy or disarmed state.
 - Catch `PanelOpenNotSentError` before `ArmMERequestError` to distinguish
-  a failed connection from an ambiguous Open. Mark data unavailable and
+  failed preparation or connection from an ambiguous Open. Mark data unavailable and
   recheck device identity and capabilities on the next scheduled read. Do
   not queue a command. A cancelled call can carry this same exception as
   its cause. No custom HTTP traces or retry middleware are needed.

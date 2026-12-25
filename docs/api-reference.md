@@ -225,10 +225,13 @@ The existing synchronous low-level actions still return acknowledgements,
 not verified state. Avoid HTTP middleware that retries POST requests.
 
 - `PanelOpenNotSentError` (an `ArmMERequestError` subclass) means the
-  transport could not acquire a connection for Open. The synchronous
-  client recognizes only Requests' `ConnectTimeout`; the async client
-  recognizes aiohttp connector and connection-timeout errors. A later
-  scheduled read is safe. Do not automatically retry the user's command.
+  client did not send Open. For Open itself, the synchronous client recognizes
+  only Requests' `ConnectTimeout`; the async client recognizes aiohttp connector
+  and connection-timeout errors. The async client also reports transport failures
+  during token renewal or capability lookup **before** a snapshot or verified
+  control opens a session. This does not apply to standalone metadata calls or
+  failures inside an open session. A later scheduled read is safe. Do not
+  automatically retry the user's command.
 - `PanelOpenRejectedError` (a `CommandRejectedError` subclass, importable from
   `pyfskelec`) indicates an explicit negative Open acknowledgement during a
   snapshot or verified control. No action was sent. Check the panel code and

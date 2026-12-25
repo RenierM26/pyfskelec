@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
@@ -86,6 +86,19 @@ except ModuleNotFoundError as error:
 
 __all__ = ["AsyncArmMEClient", "MonitoringSnapshot", "PanelOpenNotSentError", "PanelSessionError"]
 _CLOSE_DELAYS = (1, 2, 4, 8)
+
+
+class _TransportError(ArmMERequestError):
+    """A request failed in transit; delivery of that request is unknown."""
+
+
+@contextmanager
+def _before_open() -> Iterator[None]:
+    """Only preparation failed; the panel transaction has not started."""
+    try:
+        yield
+    except _TransportError:
+        raise PanelOpenNotSentError("Panel transaction could not start") from None
 
 
 class _CloseNotSent(ArmMERequestError):
@@ -180,7 +193,7 @@ class AsyncArmMEClient:
                 total=timeout.total, connect=timeout.total * 0.9, ceil_threshold=math.inf
             )
         received = False
-        failure: type[ArmMERequestError] = ArmMERequestError
+        failure: type[ArmMERequestError] = _TransportError
         try:
             async with self._session.request(
                 method,
@@ -209,8 +222,10 @@ class AsyncArmMEClient:
                 and not isinstance(err, aiohttp.ClientSSLError)
             ):
                 failure = _CloseNotSent
-        except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
+        except (aiohttp.ClientError, TimeoutError, OSError):
             pass
+        except ValueError:
+            failure = ArmMERequestError
         else:
             try:
                 return status, json.loads(body)
@@ -364,7 +379,8 @@ class AsyncArmMEClient:
     @asynccontextmanager
     async def _panel(self, device: DeviceSummary, code: str) -> AsyncIterator[DeviceOpenInfo]:
         self._sessions.check(device.device_id)
-        await self._ensure_token()
+        with _before_open():
+            await self._ensure_token()
         opening = asyncio.create_task(self._open(device, code))
         cancelled = False
         try:
@@ -452,8 +468,9 @@ class AsyncArmMEClient:
         validate_target(device, code, command.partition)
         async with self._lock:
             self._sessions.check(device.device_id)
-            await self._ensure_token()
-            cap = await self._capability(device.device_id)
+            with _before_open():
+                await self._ensure_token()
+                cap = await self._capability(device.device_id)
             check_capability(command, device, cap)
             async with self._panel(device, code):
                 sid = new_session_id()
