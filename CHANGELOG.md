@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.4](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.4) — 2026-12-25
+
 - Distinguish an Open that never connected (`PanelOpenNotSentError`) from a
   refused code and a missing reply. Allow the next scheduled read, including
   after a cancelled attempt, without clearing uncertain sessions.
