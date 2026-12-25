@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.6](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.6) — 2026-12-25
+
 - Ship inline type information with a `py.typed` marker. CI now checks the
   SDK, scripts and tests with strict mypy and the integration's Ruff
   conventions while retaining Python 3.13 support.
