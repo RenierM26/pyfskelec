@@ -17,7 +17,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from pyfskelec import ArmMEAuthError, ArmMERequestError, DeviceSummary, async_client
+from pyfskelec import (
+    ArmMEAuthError,
+    ArmMERequestError,
+    DeviceSummary,
+    PanelOpenNotSentError,
+    async_client,
+)
 from pyfskelec.async_client import AsyncArmMEClient, PanelSessionError
 from pyfskelec.const import DEFAULT_APP_VERSION, DEFAULT_CLIENT_ID
 
@@ -114,6 +120,106 @@ async def _server(
             cloud.resume.set()
         assert not session.closed
         assert dict(session.headers) == {"User-Agent": "shared"}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@_run
+async def test_unsent_open_releases_only_its_own_guard(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.replies["Open"] = [web.Response(status=503)]
+        other = replace(_DEVICE, device_id=43)
+        with pytest.raises(PanelSessionError):
+            await client.read_snapshot(other, _CODE)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def refuse(self: Any, req: Any, **kwargs: Any) -> None:
+            started.set()
+            await release.wait()
+            raise aiohttp.ClientConnectorError(req.connection_key, OSError(_PASSWORD))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(aiohttp.BaseConnector, "connect", refuse)
+            poll = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE))
+            await started.wait()
+            assert client.panel_session_pending(42)
+            if cancel:
+                poll.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError) as cancelled:
+                    await poll
+                assert isinstance(cancelled.value.__cause__, PanelOpenNotSentError)
+            else:
+                with pytest.raises(PanelOpenNotSentError) as failure:
+                    await poll
+                assert failure.value.__context__ is None
+                assert _PASSWORD not in "".join(traceback.format_exception(failure.value))
+        assert not client.panel_session_pending(42)
+        assert client.panel_session_pending(43)
+        assert cloud.calls == ["Token", "Open"]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Open", *_POLL]
+
+
+@_run
+async def test_connector_deadline_is_not_a_lost_open_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch, timeout=0.25) as (cloud, client):
+
+        async def stall(*args: Any, **kwargs: Any) -> None:
+            await asyncio.Future[None]()
+
+        with monkeypatch.context() as patch:
+            # Force a new pool key, without ever connecting to another service.
+            patch.setattr(async_client, "DEFAULT_BASE_URL", "http://127.0.0.1:1")
+            patch.setattr(aiohttp.TCPConnector, "_create_connection", stall)
+            with pytest.raises(PanelOpenNotSentError):
+                await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token"]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", *_POLL]
+
+
+@pytest.mark.parametrize("case", ["recover", "exhausted", "deadline", "tls", "lost"])
+@_run
+async def test_close_only_retries_unsent_connections(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    original = aiohttp.BaseConnector.connect
+    attempts = 0
+
+    async def connect(self: Any, req: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        if req.url.path.endswith("/Close"):
+            attempts += 1
+            if case == "tls":
+                raise aiohttp.ClientConnectorSSLError(req.connection_key, OSError(_PASSWORD))
+            if case == "lost":
+                raise aiohttp.ServerDisconnectedError(_PASSWORD)
+            if attempts < 3 or case == "exhausted":
+                raise aiohttp.ClientConnectorError(req.connection_key, OSError(_PASSWORD))
+        return await original(self, req, **kwargs)
+
+    async with _server(monkeypatch, timeout=0.4) as (cloud, client), asyncio.timeout(3):
+        monkeypatch.setattr(aiohttp.BaseConnector, "connect", connect)
+        if case != "deadline":
+            monkeypatch.setattr(async_client, "_CLOSE_DELAYS", (0, 0))
+        if case == "recover":
+            await client.read_snapshot(_DEVICE, _CODE)
+            assert not client.panel_session_pending(42)
+            assert cloud.calls == ["Token", *_POLL]
+        else:
+            with pytest.raises(PanelSessionError) as failure:
+                await client.read_snapshot(_DEVICE, _CODE)
+            assert _PASSWORD not in "".join(traceback.format_exception(failure.value))
+            assert client.panel_session_pending(42)
+            with pytest.raises(PanelSessionError, match="refusing"):
+                await client.read_snapshot(_DEVICE, _CODE)
+            assert cloud.calls == ["Token", *_POLL[:-1]]
+        assert attempts == (3 if case in ("recover", "exhausted") else 1)
 
 
 @_run

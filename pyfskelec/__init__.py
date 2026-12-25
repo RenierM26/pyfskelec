@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._controls import bypass_blocked_reason, control_blocked_reason, valid_panel_code
 from .client import ArmMEClient, new_session_id
 from .exceptions import (
     ArmMEAuthError,
@@ -9,6 +10,7 @@ from .exceptions import (
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
+    PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
 )
@@ -61,6 +63,7 @@ __all__ = [
     "DeviceRealtimeProperties",
     "DeviceSummary",
     "OperationResult",
+    "PanelOpenNotSentError",
     "PanelOpenRejectedError",
     "PanelSessionError",
     "PanelSnapshot",
@@ -70,5 +73,8 @@ __all__ = [
     "PingResult",
     "TokenBundle",
     "ZoneStatus",
+    "bypass_blocked_reason",
+    "control_blocked_reason",
     "new_session_id",
+    "valid_panel_code",
 ]

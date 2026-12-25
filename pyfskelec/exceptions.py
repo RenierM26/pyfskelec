@@ -15,6 +15,10 @@ class ArmMERequestError(ArmMEError):
     """Raised when an API request fails or returns an invalid response."""
 
 
+class PanelOpenNotSentError(ArmMERequestError):
+    """Open could not connect. A later read is safe; never queue a command."""
+
+
 class PanelSessionError(ArmMERequestError):
     """An uncertain open or close prevents further transactions for this device."""
 

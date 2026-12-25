@@ -30,15 +30,60 @@ _ACTIONS = {"away": _AWAY_ARM, "stay": _STAY_ARM, "sleep": _SLEEP_ARM, "disarm":
 READ_DELAYS = (0, 1, 1)
 
 
+def valid_panel_code(code: object) -> bool:
+    """Accept a nonempty string of ASCII digits, preserving any leading zeroes."""
+    return isinstance(code, str) and code.isascii() and code.isdecimal()
+
+
+def _device_blocked_reason(device: DeviceSummary) -> str | None:
+    if device.enabled is not True:
+        return "device_disabled"
+    if device.is_rest is not True:
+        return "https_device_not_confirmed"
+    return None
+
+
+def control_blocked_reason(
+    device: DeviceSummary, cap: DeviceCapability, partition: int
+) -> str | None:
+    """Explain a static HTTPS control restriction without exposing account data.
+
+    None does not authorize a write: the action, live state and fresh capabilities
+    still have to be checked by the client.
+    """
+    if reason := _device_blocked_reason(device):
+        return reason
+    if cap.device_type_id != device.device_type_id:
+        return "device_type_mismatch"
+    if cap.rest_api is False:
+        return "rest_api_disabled"
+    if cap.has_panel is False:
+        return "panel_not_present"
+    if type(partition) is not int or not 1 <= partition <= cap.partitions:
+        return "partition_not_controllable"
+    return None if device.has_partition_access(partition) else "partition_not_in_access_list"
+
+
+def bypass_blocked_reason(cap: DeviceCapability) -> str | None:
+    """Explain missing zone capabilities, independently of account and live state."""
+    if not cap.zone_bypass:
+        return "zone_bypass_not_advertised"
+    if not cap.zone_status:
+        return "zone_status_not_advertised"
+    if cap.zones < 1:
+        return "zone_count_missing"
+    return None
+
+
 def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
     """Refuse to infer a writable transport or a partition from missing data."""
     if any(
         type(n) is not int or n < 1 for n in (device.device_id, device.device_type_id, partition)
     ):
         raise ValueError("Device ID, device type and partition must be positive integers")
-    if not isinstance(code, str) or not code.isascii() or not code.isdecimal():
+    if not valid_panel_code(code):
         raise ValueError("panel_code must be a string of digits")
-    if device.enabled is not True or device.is_rest is not True:
+    if _device_blocked_reason(device) is not None:
         raise CommandRejectedError("Controls require an enabled HTTPS device")
     if not device.has_partition_access(partition):
         raise CommandRejectedError("Partition is not in the account's access list")
@@ -166,7 +211,7 @@ class ZoneCommand:
             raise ValueError("Use a positive zone number and a boolean bypass state")
 
     def supported(self, cap: DeviceCapability) -> bool:
-        return cap.zone_bypass and cap.zone_status and self.zone <= cap.zones
+        return bypass_blocked_reason(cap) is None and self.zone <= cap.zones
 
     def fields(self) -> dict[str, object]:
         return {"ZoneId": self.zone, "State": self.bypass, **_zero_location()}
@@ -202,12 +247,8 @@ def _zero_location() -> dict[str, object]:
 def check_capability(
     command: PartitionCommand | ZoneCommand, device: DeviceSummary, cap: DeviceCapability
 ) -> None:
-    if (
-        cap.device_type_id != device.device_type_id
-        or cap.has_panel is False
-        or cap.rest_api is False
-        or command.partition > cap.partitions
-        or not command.supported(cap)
+    if control_blocked_reason(device, cap, command.partition) is not None or not command.supported(
+        cap
     ):
         raise CommandRejectedError("Device does not advertise this operation and its status read")
 

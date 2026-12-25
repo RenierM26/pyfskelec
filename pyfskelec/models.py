@@ -401,6 +401,12 @@ class DeviceProperties:
     wireless_enabled: bool | None
     sigfox_enabled: bool | None
 
+    def names_for(self, device_id: int) -> DeviceConfigNames:
+        """Return no labels when the response does not identify the requested panel."""
+        if type(device_id) is not int or device_id < 1 or self.device_id != device_id:
+            return DeviceConfigNames.from_json_string(None)
+        return self.names
+
     @staticmethod
     def from_json(data: dict[str, Any]) -> DeviceProperties:
         """Return DeviceProperties parsed from an API payload."""

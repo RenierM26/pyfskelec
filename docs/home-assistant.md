@@ -52,6 +52,11 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
 - If `snapshot.communicator is None`, mark only the affected entities
   unavailable. Keep the current partition, zone and SIM readings. Never
   convert missing data to a healthy or disarmed state.
+- Catch `PanelOpenNotSentError` before `ArmMERequestError` to distinguish
+  a failed connection from an ambiguous Open. Mark data unavailable and
+  recheck device identity and capabilities on the next scheduled read. Do
+  not queue a command. A cancelled call can carry this same exception as
+  its cause. No custom HTTP traces or retry middleware are needed.
 - Catch `PanelOpenRejectedError` before `CommandRejectedError` for a refused
   Open during a snapshot or verified control. If the saved code was used,
   suspend automatic attempts and ask the user to check the code and permissions.
