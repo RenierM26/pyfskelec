@@ -14,7 +14,12 @@ from ._protocol import (
     panel_action_payload,
     panel_status_path,
 )
-from .exceptions import ArmMERequestError, CommandRejectedError, CommandUnconfirmedError
+from .exceptions import (
+    ArmMERequestError,
+    CommandRejectedError,
+    CommandUnconfirmedError,
+    PartitionStateRejectedError,
+)
 from .models import (
     AlarmState,
     DeviceCapability,
@@ -174,7 +179,7 @@ class PartitionCommand:
     def _check_ready(self, status: PartitionStatus, state: AlarmState) -> None:
         if self.mode == "disarm":
             if state in (AlarmState.UNKNOWN, AlarmState.ARM_FAILED):
-                raise CommandRejectedError("Cannot confirm the current armed mode")
+                raise PartitionStateRejectedError("Cannot confirm the current armed mode", status)
         elif (
             status.exit_delay
             or state == AlarmState.TRIGGERED
@@ -183,7 +188,7 @@ class PartitionCommand:
             or status.sleep_armed
             or status.active_stay_profiles
         ):
-            raise CommandRejectedError("Partition is not ready for an arm command")
+            raise PartitionStateRejectedError("Partition is not ready for an arm command", status)
 
     def _matches(self, status: PartitionStatus, state: AlarmState) -> bool:
         if self.mode == "disarm":

@@ -143,7 +143,7 @@ class DeviceSummary:
         return DeviceSummary(
             name=str(data.get("Name", "")),
             device_id=int(data.get("DeviceId", 0)),
-            serial_no=str(data.get("SerialNo", "")),
+            serial_no=str(data.get("SerialNo") or ""),
             device_type_name=str(data.get("DeviceTypeName", "")),
             device_type_id=int(data.get("DeviceTypeId", 0)),
             com_type_name=str(data.get("ComTypeName", "")),
@@ -352,24 +352,47 @@ class DeviceConfigNames:
     partition_names: dict[str, str] | None
     panel_output_names: dict[str, str] | None
 
+    # Preserve the original value semantics of empty labels. A caller confirming
+    # a target must also distinguish absent names from an unreadable response.
+    invalid_fields: frozenset[str] = field(default_factory=frozenset, kw_only=True, compare=False)
+
     @staticmethod
     def from_json_string(raw: str | None) -> DeviceConfigNames:
-        """Parse an embedded config object, or return empty names."""
+        """Keep valid maps independent and flag malformed metadata without leaking labels."""
+        invalid: set[str] = set()
         try:
-            payload = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            payload = {}
+            payload = json.loads(raw) if raw not in (None, "") else {}
+        except (TypeError, ValueError, RecursionError):
+            payload = None
         if not isinstance(payload, dict):
+            invalid.add("DeviceConfig")
             payload = {}
+
+        def names(key: str) -> dict[str, str] | None:
+            value = payload.get(key)
+            if value is None:
+                return None
+            if isinstance(value, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+            ):
+                return value
+            invalid.add(key)
+            return None
+
+        device_name = payload.get("DeviceName")
+        if device_name is not None and not isinstance(device_name, str):
+            invalid.add("DeviceName")
+            device_name = None
         return DeviceConfigNames(
-            device_name=payload.get("DeviceName"),
-            zone_names=payload.get("ZoneNames", {}) or {},
-            user_names=payload.get("UserNames", {}) or {},
-            input_names=payload.get("InputNames"),
-            output_names=payload.get("OutputNames"),
-            button_names=payload.get("ButtonNames"),
-            partition_names=payload.get("PartitionNames"),
-            panel_output_names=payload.get("PanelOutputNames"),
+            device_name=device_name,
+            zone_names=names("ZoneNames") or {},
+            user_names=names("UserNames") or {},
+            input_names=names("InputNames"),
+            output_names=names("OutputNames"),
+            button_names=names("ButtonNames"),
+            partition_names=names("PartitionNames"),
+            panel_output_names=names("PanelOutputNames"),
+            invalid_fields=frozenset(invalid),
         )
 
 
@@ -401,9 +424,14 @@ class DeviceProperties:
     wireless_enabled: bool | None
     sigfox_enabled: bool | None
 
-    def names_for(self, device_id: int) -> DeviceConfigNames:
+    def names_for(self, device_id: int, *, serial_no: str | None = None) -> DeviceConfigNames:
         """Return no labels when the response does not identify the requested panel."""
-        if type(device_id) is not int or device_id < 1 or self.device_id != device_id:
+        if (
+            type(device_id) is not int
+            or device_id < 1
+            or self.device_id != device_id
+            or (serial_no and self.serial_no and self.serial_no != serial_no)
+        ):
             return DeviceConfigNames.from_json_string(None)
         return self.names
 
@@ -416,7 +444,7 @@ class DeviceProperties:
         serial_state_raw = data.get("SerialState")
         return DeviceProperties(
             device_id=int(data.get("DeviceId", 0)),
-            serial_no=str(data.get("SerialNo", "")),
+            serial_no=str(data.get("SerialNo") or ""),
             company_id=int(data.get("CompanyId", 0)),
             cl=data.get("CL"),
             device_type_name=str(data.get("DeviceTypeName", "")),
