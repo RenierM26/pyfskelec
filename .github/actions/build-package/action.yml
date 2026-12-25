@@ -37,5 +37,11 @@ runs:
         fi
         "$smoke_env/bin/python" -m pip install "${report_args[@]}" "$GITHUB_WORKSPACE"/dist/*.whl
         "$smoke_env/bin/python" -m pip check
+        "$smoke_env/bin/python" -I - <<'PY'
+        from importlib.resources import files
+
+        if not files("pyfskelec").joinpath("py.typed").is_file():
+            raise SystemExit("The installed SDK is missing its py.typed marker")
+        PY
         "$smoke_env/bin/python" -I -m pyfskelec --help
         "$smoke_env/bin/pyfskelec" --help

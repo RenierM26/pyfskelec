@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 import re
-from typing import Any, TypeVar
+from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 import uuid
 
@@ -41,7 +41,6 @@ _PANEL_PRIVATE_ENDPOINTS = (
     _STAY_ARM,
     _SLEEP_ARM,
 )
-_PanelResult = TypeVar("_PanelResult")
 
 
 def _panel_endpoint(path: str) -> str | None:
@@ -93,12 +92,12 @@ def _redact_panel_diagnostics(data: dict[str, Any], panel_code: str) -> dict[str
     }
 
 
-def _parse_panel_object(
+def _parse_panel_object[PanelResult](
     data: object,
-    parser: Callable[[dict[str, Any]], _PanelResult],
+    parser: Callable[[dict[str, Any]], PanelResult],
     endpoint: str,
     panel_code: str = "",
-) -> _PanelResult:
+) -> PanelResult:
     """Parse a panel response without echoing malformed values in exceptions."""
     if isinstance(data, dict):
         try:
@@ -108,15 +107,20 @@ def _parse_panel_object(
     raise ArmMERequestError(f"Unexpected {endpoint} payload")
 
 
-def _parse_panel_status(
-    data: object, parser: Callable[[dict[str, Any]], _PanelResult], endpoint: str, panel_code: str
-) -> list[_PanelResult] | ApiFailure:
+def _parse_panel_status[PanelResult](
+    data: object,
+    parser: Callable[[dict[str, Any]], PanelResult],
+    endpoint: str,
+    panel_code: str,
+) -> list[PanelResult] | ApiFailure:
     """Keep reported states distinct from a structured API failure."""
     if isinstance(data, list):
         # Both public lists use one-based positions for names and controls.
         # Never relabel a sparse or reordered response as a different target.
         kind, key = (
-            ("Partition", "Partition") if endpoint == _PARTITION_STATUS else ("Zone", "ZoneId")
+            ("Partition", "Partition")
+            if endpoint == _PARTITION_STATUS
+            else ("Zone", "ZoneId")
         )
         for index, item in enumerate(data, 1):
             if not isinstance(item, dict):
@@ -126,7 +130,9 @@ def _parse_panel_status(
             number = item.get(key, index)
             if type(number) is not int or number != index:
                 raise ArmMERequestError(f"Inconsistent {kind.lower()} ordering")
-        return [_parse_panel_object(item, parser, endpoint, panel_code) for item in data]
+        return [
+            _parse_panel_object(item, parser, endpoint, panel_code) for item in data
+        ]
     return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
 
 
@@ -167,7 +173,9 @@ def _parse_devices(data: object) -> list[DeviceSummary]:
                 pass
             else:
                 continue
-        raise ArmMERequestError(f"Unexpected device list payload: invalid device at row {row}")
+        raise ArmMERequestError(
+            f"Unexpected device list payload: invalid device at row {row}"
+        )
     return devices
 
 
@@ -192,7 +200,11 @@ def open_payload(
     payload.update(deviceTypeId=int(device_type_id), PanelCode=panel_code)
     if app_version:
         payload["data"] = json.dumps({"appVersion": app_version})
-    for key, value in (("Longitude", longitude), ("Latitude", latitude), ("Accuracy", accuracy)):
+    for key, value in (
+        ("Longitude", longitude),
+        ("Latitude", latitude),
+        ("Accuracy", accuracy),
+    ):
         if value is not None:
             payload[key] = float(value)
     return payload
@@ -245,6 +257,4 @@ def communicator_path(
     device_type_id: int, device_id: int, client_id: str, session_id: str, rep: int = 0
 ) -> str:
     """Communicator requests never include a PIN."""
-    return (
-        f"{_COM_STATUS}/{int(device_type_id)}/{int(device_id)}/{client_id}/{int(rep)}/{session_id}"
-    )
+    return f"{_COM_STATUS}/{int(device_type_id)}/{int(device_id)}/{client_id}/{int(rep)}/{session_id}"

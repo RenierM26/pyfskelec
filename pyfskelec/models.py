@@ -7,7 +7,7 @@ from enum import StrEnum
 import json
 import math
 import re
-from typing import Any, TypeVar
+from typing import Any
 
 _NUMBERED_STAY_FLAG = re.compile(r"StayArmed([1-9][0-9]*)")
 _REALTIME_PROPERTY_KEYS = frozenset(
@@ -23,10 +23,11 @@ _REALTIME_PROPERTY_KEYS = frozenset(
         "WirelessEnabled",
     }
 )
-_Scalar = TypeVar("_Scalar", bool, int, str)
 
 
-def _panel_flag(data: dict[str, Any], name: str, *, default: bool | None = None) -> bool:
+def _panel_flag(
+    data: dict[str, Any], name: str, *, default: bool | None = None
+) -> bool:
     """Read a JSON boolean, retaining explicit legacy binary integers."""
     value = data.get(name, default)
     if isinstance(value, bool):
@@ -48,7 +49,9 @@ def _optional_int(data: dict[str, Any], name: str) -> int | None:
     raise ValueError(f"Invalid integer field: {name}")
 
 
-def _optional_scalar(data: dict[str, Any], name: str, expected: type[_Scalar]) -> _Scalar | None:
+def _optional_scalar[Scalar: (bool, int, str)](
+    data: dict[str, Any], name: str, expected: type[Scalar]
+) -> Scalar | None:
     value = data.get(name)
     if value is None or type(value) is expected:
         return value
@@ -137,26 +140,32 @@ class DeviceSummary:
         access = data.get("PartitionAccess")
         if access is None:
             access = []
-        if not isinstance(access, list) or any(not isinstance(item, dict) for item in access):
+        if not isinstance(access, list) or any(
+            not isinstance(item, dict) for item in access
+        ):
             raise ValueError("Invalid PartitionAccess: expected a list of objects")
         partition_access = [PartitionAccess.from_json(item) for item in access]
         return DeviceSummary(
             name=str(data.get("Name", "")),
             device_id=int(data.get("DeviceId", 0)),
-            serial_no=str(data.get("SerialNo", "")),
+            serial_no=str(data.get("SerialNo") or ""),
             device_type_name=str(data.get("DeviceTypeName", "")),
             device_type_id=int(data.get("DeviceTypeId", 0)),
             com_type_name=str(data.get("ComTypeName", "")),
             com_type_id=int(data.get("ComTypeId", 0)),
             enabled=_optional_panel_flag(data, "Enabled") is True,
             # Unknown transport metadata must not opt a device into MQTT.
-            is_rest=data.get("IsRest") if isinstance(data.get("IsRest"), bool) else None,
+            is_rest=data.get("IsRest")
+            if isinstance(data.get("IsRest"), bool)
+            else None,
             partition_access=partition_access,
             version_com=data.get("VersionCom"),
             version_panel=data.get("VersionPanel"),
             version_config=data.get("VersionConfig"),
             panel_type_id=(
-                int(data["PanelTypeId"]) if data.get("PanelTypeId") is not None else None
+                int(data["PanelTypeId"])
+                if data.get("PanelTypeId") is not None
+                else None
             ),
             panel_type_name=data.get("PanelTypeName"),
         )
@@ -191,7 +200,8 @@ class TokenBundle:
 
         refresh_token = data.get("refresh_token")
         if refresh_token is not None and (
-            not isinstance(refresh_token, str) or (refresh_token and not refresh_token.strip())
+            not isinstance(refresh_token, str)
+            or (refresh_token and not refresh_token.strip())
         ):
             raise ValueError("Invalid refresh token")
 
@@ -310,17 +320,23 @@ class DeviceCapability:
             status_delay=_optional_int(data, "StatusDelay") or 0,
             min_com_version=get_value("MinComVersion"),
             wireless=_optional_panel_flag(data, "Wireless") is True,
-            always_available_enabled=_optional_panel_flag(data, "AlwaysAvailableEnabled") is True,
+            always_available_enabled=_optional_panel_flag(
+                data, "AlwaysAvailableEnabled"
+            )
+            is True,
             wireless_enabled=_optional_panel_flag(data, "WirelessEnabled") is True,
             sigfox_enabled=_optional_panel_flag(data, "SigFoxEnabled") is True,
             serial_protocol=get_value("SerialProtocol"),
-            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
+            serial_state=int(serial_state_raw)
+            if serial_state_raw is not None
+            else None,
             serial_ready=_optional_panel_flag(data, "SerialReady"),
             is_serial=_optional_panel_flag(data, "IsSerial"),
             has_panel=_optional_panel_flag(data, "HasPanel"),
             rest_api=_optional_panel_flag(data, "RestApi"),
             partition_status=_optional_panel_flag(data, "PartitionStatus") is True,
-            partition_all_status=_optional_panel_flag(data, "PartitionAllStatus") is True,
+            partition_all_status=_optional_panel_flag(data, "PartitionAllStatus")
+            is True,
             panel_status=_optional_panel_flag(data, "PanelStatus") is True,
             away_arm=_optional_panel_flag(data, "AwayArm") is True,
             stay_arm=_optional_panel_flag(data, "StayArm") is True,
@@ -329,7 +345,8 @@ class DeviceCapability:
             reset=_optional_panel_flag(data, "Reset") is True,
             panic=_optional_panel_flag(data, "Panic") is True,
             zone_status=_optional_panel_flag(data, "ZoneStatus") is True,
-            zone_partition_status=_optional_panel_flag(data, "ZonePartitionStatus") is True,
+            zone_partition_status=_optional_panel_flag(data, "ZonePartitionStatus")
+            is True,
             zone_bypass=_optional_panel_flag(data, "ZoneBypass") is True,
             panel_output_status=_optional_panel_flag(data, "PanelOutputStatus") is True,
             panel_output_set=_optional_panel_flag(data, "PanelOutputSet") is True,
@@ -352,24 +369,49 @@ class DeviceConfigNames:
     partition_names: dict[str, str] | None
     panel_output_names: dict[str, str] | None
 
+    # Preserve the original value semantics of empty labels. A caller confirming
+    # a target must also distinguish absent names from an unreadable response.
+    invalid_fields: frozenset[str] = field(
+        default_factory=frozenset, kw_only=True, compare=False
+    )
+
     @staticmethod
     def from_json_string(raw: str | None) -> DeviceConfigNames:
-        """Parse an embedded config object, or return empty names."""
+        """Keep valid maps independent and flag malformed metadata without leaking labels."""
+        invalid: set[str] = set()
         try:
-            payload = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            payload = {}
+            payload = json.loads(raw) if raw not in (None, "") else {}
+        except (TypeError, ValueError, RecursionError):
+            payload = None
         if not isinstance(payload, dict):
+            invalid.add("DeviceConfig")
             payload = {}
+
+        def names(key: str) -> dict[str, str] | None:
+            value = payload.get(key)
+            if value is None:
+                return None
+            if isinstance(value, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+            ):
+                return value
+            invalid.add(key)
+            return None
+
+        device_name = payload.get("DeviceName")
+        if device_name is not None and not isinstance(device_name, str):
+            invalid.add("DeviceName")
+            device_name = None
         return DeviceConfigNames(
-            device_name=payload.get("DeviceName"),
-            zone_names=payload.get("ZoneNames", {}) or {},
-            user_names=payload.get("UserNames", {}) or {},
-            input_names=payload.get("InputNames"),
-            output_names=payload.get("OutputNames"),
-            button_names=payload.get("ButtonNames"),
-            partition_names=payload.get("PartitionNames"),
-            panel_output_names=payload.get("PanelOutputNames"),
+            device_name=device_name,
+            zone_names=names("ZoneNames") or {},
+            user_names=names("UserNames") or {},
+            input_names=names("InputNames"),
+            output_names=names("OutputNames"),
+            button_names=names("ButtonNames"),
+            partition_names=names("PartitionNames"),
+            panel_output_names=names("PanelOutputNames"),
+            invalid_fields=frozenset(invalid),
         )
 
 
@@ -401,9 +443,16 @@ class DeviceProperties:
     wireless_enabled: bool | None
     sigfox_enabled: bool | None
 
-    def names_for(self, device_id: int) -> DeviceConfigNames:
+    def names_for(
+        self, device_id: int, *, serial_no: str | None = None
+    ) -> DeviceConfigNames:
         """Return no labels when the response does not identify the requested panel."""
-        if type(device_id) is not int or device_id < 1 or self.device_id != device_id:
+        if (
+            type(device_id) is not int
+            or device_id < 1
+            or self.device_id != device_id
+            or (serial_no and self.serial_no and self.serial_no != serial_no)
+        ):
             return DeviceConfigNames.from_json_string(None)
         return self.names
 
@@ -416,7 +465,7 @@ class DeviceProperties:
         serial_state_raw = data.get("SerialState")
         return DeviceProperties(
             device_id=int(data.get("DeviceId", 0)),
-            serial_no=str(data.get("SerialNo", "")),
+            serial_no=str(data.get("SerialNo") or ""),
             company_id=int(data.get("CompanyId", 0)),
             cl=data.get("CL"),
             device_type_name=str(data.get("DeviceTypeName", "")),
@@ -432,7 +481,9 @@ class DeviceProperties:
             ss1=float(ss1_raw) if ss1_raw is not None else None,
             ss2=float(ss2_raw) if ss2_raw is not None else None,
             serial_protocol=data.get("SerialProtocol"),
-            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
+            serial_state=int(serial_state_raw)
+            if serial_state_raw is not None
+            else None,
             serial_ready=data.get("SerialReady"),
             rest_api=data.get("RestApi"),
             always_available_enabled=data.get("AlwaysAvailableEnabled"),
@@ -463,7 +514,9 @@ class DeviceRealtimeProperties:
         if _REALTIME_PROPERTY_KEYS.isdisjoint(data):
             raise ValueError("No recognized realtime properties")
         return DeviceRealtimeProperties(
-            always_available_enabled=_optional_scalar(data, "AlwaysAvailableEnabled", bool),
+            always_available_enabled=_optional_scalar(
+                data, "AlwaysAvailableEnabled", bool
+            ),
             ss1=_optional_signal(data, "SS1"),
             ss2=_optional_signal(data, "SS2"),
             serial_protocol=_optional_scalar(data, "SerialProtocol", str),
@@ -512,7 +565,9 @@ class CompanyInfo:
             emergency_number=get_value("EmergencyNumber"),
             support_email=get_value("SupportEmail"),
             has_created_theme=bool(get_value("HasCreatedTheme", False)),
-            company_theme_id=int(company_theme_raw) if company_theme_raw is not None else None,
+            company_theme_id=int(company_theme_raw)
+            if company_theme_raw is not None
+            else None,
             date_last_updated_utc=get_value("DateLastUpdatedUtc"),
         )
 
@@ -572,7 +627,9 @@ class DeviceOpenInfo:
             always_available_enabled=get_value("AlwaysAvailableEnabled"),
             wireless_enabled=get_value("WirelessEnabled"),
             sigfox_enabled=get_value("SigFoxEnabled"),
-            serial_state=int(serial_state_raw) if serial_state_raw is not None else None,
+            serial_state=int(serial_state_raw)
+            if serial_state_raw is not None
+            else None,
             serial_ready=get_value("SerialReady"),
             version_number=get_value("VersionNumber"),
             has_panic=get_value("HasPanic"),
@@ -625,7 +682,9 @@ class PartitionStatus:
     stay_armed1: bool
     alarmed: bool
     _: KW_ONLY
-    additional_stay_armed: dict[int, bool | None] = field(default_factory=dict, hash=False)
+    additional_stay_armed: dict[int, bool | None] = field(
+        default_factory=dict, hash=False
+    )
     sleep_armed: bool | None = None
     not_ready_status: bool | None = None
     panic_alarmed: bool | None = None
@@ -688,7 +747,11 @@ class PartitionStatus:
             return AlarmState.ARMING
         if modes:
             return modes[0]
-        return AlarmState.DISARMED if self._all_modes_reported(capability) else AlarmState.UNKNOWN
+        return (
+            AlarmState.DISARMED
+            if self._all_modes_reported(capability)
+            else AlarmState.UNKNOWN
+        )
 
     def _all_modes_reported(self, capability: DeviceCapability | None) -> bool:
         if not self.stay_armed1_reported:
@@ -700,7 +763,9 @@ class PartitionStatus:
         highest = max(flags, default=1)
         if capability is not None:
             highest = max(highest, capability.stay_arms)
-        return highest == len(flags) + 1 and all(flag is not None for flag in flags.values())
+        return highest == len(flags) + 1 and all(
+            flag is not None for flag in flags.values()
+        )
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> PartitionStatus:
@@ -713,7 +778,8 @@ class PartitionStatus:
             additional_stay_armed={
                 int(match[1]): _optional_panel_flag(data, name)
                 for name in data
-                if name != "StayArmed1" and (match := _NUMBERED_STAY_FLAG.fullmatch(name))
+                if name != "StayArmed1"
+                and (match := _NUMBERED_STAY_FLAG.fullmatch(name))
             },
             sleep_armed=_optional_panel_flag(data, "SleepArmed"),
             not_ready_status=_optional_panel_flag(data, "NotReadyStatus"),
@@ -750,10 +816,14 @@ class ApiFailure:
         return ApiFailure(
             succeeded=_panel_flag(data, "Succeeded", default=False),
             apn_error_code=(
-                int(data["ApnErrorCode"]) if data.get("ApnErrorCode") is not None else None
+                int(data["ApnErrorCode"])
+                if data.get("ApnErrorCode") is not None
+                else None
             ),
             custom_error_code=(
-                int(data["CustomErrorCode"]) if data.get("CustomErrorCode") is not None else None
+                int(data["CustomErrorCode"])
+                if data.get("CustomErrorCode") is not None
+                else None
             ),
             message=data.get("Message"),
             level=(int(data["Level"]) if data.get("Level") is not None else None),
@@ -912,10 +982,14 @@ class AppVersionInfo:
             beta_version=str(data.get("BetaVersion", "")),
             force_update_version=str(data.get("ForceUpdateVersion", "")),
             terms_version=(
-                str(data["TermsVersion"]) if data.get("TermsVersion") is not None else None
+                str(data["TermsVersion"])
+                if data.get("TermsVersion") is not None
+                else None
             ),
             privacy_version=(
-                str(data["PrivacyVersion"]) if data.get("PrivacyVersion") is not None else None
+                str(data["PrivacyVersion"])
+                if data.get("PrivacyVersion") is not None
+                else None
             ),
         )
 

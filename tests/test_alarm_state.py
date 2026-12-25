@@ -35,11 +35,15 @@ _OFF = {"AwayArmed": False, "Alarmed": False, "StayArmed1": False, "SleepArmed":
     ],
 )
 def test_reported_modes(flags: dict[str, object], state: AlarmState) -> None:
+    """Map reported partition flags to the corresponding alarm state."""
     assert PartitionStatus.from_json({**_OFF, **flags}).alarm_state is state
 
 
 def test_stay_presence_affects_equality_but_keeps_legacy_bool() -> None:
-    missing = PartitionStatus.from_json({k: v for k, v in _OFF.items() if k != "StayArmed1"})
+    """Preserve the legacy boolean while tracking whether stay mode was reported."""
+    missing = PartitionStatus.from_json(
+        {k: v for k, v in _OFF.items() if k != "StayArmed1"}
+    )
     explicit = PartitionStatus.from_json(_OFF)
     assert missing.stay_armed1 is explicit.stay_armed1 is False
     assert not missing.stay_armed1_reported and explicit.stay_armed1_reported
@@ -52,12 +56,17 @@ def test_stay_presence_affects_equality_but_keeps_legacy_bool() -> None:
 
 
 def test_advertised_modes_must_be_accounted_for() -> None:
+    """Do not infer disarmed when a supported mode is unreported."""
     secondary = DeviceCapability.from_json({"SleepArm": True, "StayArms": 2})
-    assert PartitionStatus.from_json(_OFF).alarm_state_for(secondary) is AlarmState.UNKNOWN
+    assert (
+        PartitionStatus.from_json(_OFF).alarm_state_for(secondary) is AlarmState.UNKNOWN
+    )
     complete = PartitionStatus.from_json({**_OFF, "StayArmed2": False})
     assert complete.alarm_state_for(secondary) is AlarmState.DISARMED
     no_sleep = DeviceCapability.from_json({"SleepArm": False, "StayArms": 1})
-    row = PartitionStatus.from_json({k: v for k, v in _OFF.items() if k != "SleepArmed"})
+    row = PartitionStatus.from_json(
+        {k: v for k, v in _OFF.items() if k != "SleepArmed"}
+    )
     assert row.alarm_state is AlarmState.UNKNOWN
     assert row.alarm_state_for(no_sleep) is AlarmState.DISARMED
     assert row.alarm_state_for(secondary) is AlarmState.UNKNOWN
@@ -76,8 +85,10 @@ def test_advertised_modes_must_be_accounted_for() -> None:
     ],
 )
 def test_mqtt_uses_same_interpretation(mask: int, state: AlarmState) -> None:
+    """Interpret MQTT modes consistently with the HTTPS status model."""
     report = ArmMEFeed(42, "123", panel=True).decode(
-        "Dev/ArmMe/v1/Out/123/Panel", json.dumps({"PST": [{"IND": 1, "STA": mask}]}).encode()
+        "Dev/ArmMe/v1/Out/123/Panel",
+        json.dumps({"PST": [{"IND": 1, "STA": mask}]}).encode(),
     )
     assert report is not None
     partition = report.partitions[1]

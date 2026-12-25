@@ -5,13 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 import json
-from typing import Any, TypeVar
+from typing import Any
 
 from .exceptions import ArmMERequestError
 from .models import PartitionStatus, ZoneStatus
-
-_Status = TypeVar("_Status")
-_Value = TypeVar("_Value", int, str, bool)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,7 +80,11 @@ def _partition(word: int) -> MqttPartitionStatus:
         status=word,
         away_armed=bool(word & 0x03),
         stay_armed1=bool(word & 0x04),
-        additional_stay_armed={2: bool(word & 0x08), 3: bool(word & 0x10), 4: bool(word & 0x20)},
+        additional_stay_armed={
+            2: bool(word & 0x08),
+            3: bool(word & 0x10),
+            4: bool(word & 0x20),
+        },
         sleep_armed=bool(word & 0x48),
         arm_failed=bool(word & 0x80),
         alarmed=bool(word & 0x100),
@@ -113,10 +114,10 @@ def _zone(word: int) -> MqttZoneStatus:
     )
 
 
-def _rows(rows: object, decode: Callable[[int], _Status]) -> dict[int, _Status]:
+def _rows[Status](rows: object, decode: Callable[[int], Status]) -> dict[int, Status]:
     if not isinstance(rows, list):
         raise ValueError
-    result: dict[int, _Status] = {}
+    result: dict[int, Status] = {}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError
@@ -152,7 +153,9 @@ def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapsh
     )
 
 
-def _value(data: dict[str, Any], key: str, kind: type[_Value], old: _Value | None) -> _Value | None:
+def _value[Value: (int, str, bool)](
+    data: dict[str, Any], key: str, kind: type[Value], old: Value | None
+) -> Value | None:
     value = data.get(key)
     if value is None:
         return old
@@ -172,7 +175,9 @@ def _channels(
     return result
 
 
-def _status(old: MqttCommunicatorStatus, data: dict[str, Any]) -> MqttCommunicatorStatus:
+def _status(
+    old: MqttCommunicatorStatus, data: dict[str, Any]
+) -> MqttCommunicatorStatus:
     return replace(
         old,
         voltage=_value(data, "VIN", int, old.voltage),
@@ -223,7 +228,11 @@ class ArmMEFeed:
             if topic.endswith("/Panel"):
                 new = _panel(old, data)
                 # A renewal can be acknowledged without a change of state.
-                if data.get("PST") or data.get("ZST") or data.get("CON", {}).get("STA") is True:
+                if (
+                    data.get("PST")
+                    or data.get("ZST")
+                    or data.get("CON", {}).get("STA") is True
+                ):
                     self.panel_replies += 1
             elif topic.endswith("/Status"):
                 new = replace(old, communicator=_status(old.communicator, data))
@@ -231,7 +240,8 @@ class ArmMEFeed:
                 # Do not retain SIM, IMEI, MAC or other identifiers from Info.
                 firmware = _value(data, "FWV", str, old.communicator.firmware_version)
                 new = replace(
-                    old, communicator=replace(old.communicator, firmware_version=firmware)
+                    old,
+                    communicator=replace(old.communicator, firmware_version=firmware),
                 )
         except (ValueError, RecursionError):
             return None

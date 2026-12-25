@@ -34,6 +34,7 @@ def client() -> ArmMEClient:
 
 
 def test_partition_keeps_additional_reported_states() -> None:
+    """Preserve additional partition status flags in the parsed model."""
     status = PartitionStatus.from_json(
         {
             **_PARTITION,
@@ -66,6 +67,7 @@ def test_partition_keeps_additional_reported_states() -> None:
 
 
 def test_partition_keeps_legacy_construction_and_missing_defaults() -> None:
+    """Keep older partition constructors compatible with optional fields."""
     status = PartitionStatus.from_json(_PARTITION)
 
     assert status == PartitionStatus(False, False, False, False)
@@ -76,14 +78,20 @@ def test_partition_keeps_legacy_construction_and_missing_defaults() -> None:
     assert status.burglar_alarmed is None
 
 
-@pytest.mark.parametrize("field", ["SleepArmed", "NotReadyStatus", "StayArmed2", "OtherAlarmed"])
+@pytest.mark.parametrize(
+    "field", ["SleepArmed", "NotReadyStatus", "StayArmed2", "OtherAlarmed"]
+)
 def test_partition_rejects_malformed_additional_flags(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, field: str
 ) -> None:
-    monkeypatch.setattr(client, "get_json", lambda _: [{**_PARTITION, field: _PANEL_CODE}])
+    """Reject malformed optional partition flags rather than coercing them."""
+    monkeypatch.setattr(
+        client, "get_json", lambda _: [{**_PARTITION, field: _PANEL_CODE}]
+    )
 
     with pytest.raises(
-        ArmMERequestError, match="Unexpected /api/AlarmSystem/PartitionStatusAll payload"
+        ArmMERequestError,
+        match="Unexpected /api/AlarmSystem/PartitionStatusAll payload",
     ) as err:
         client.partition_status_all(1, 2, _PANEL_CODE, session_id=_SESSION_ID)
 
@@ -91,6 +99,7 @@ def test_partition_rejects_malformed_additional_flags(
 
 
 def test_zone_keeps_additional_reported_states() -> None:
+    """Preserve additional zone state when the panel supplies it."""
     status = ZoneStatus.from_json(
         {
             **_ZONE,
@@ -118,6 +127,7 @@ def test_zone_keeps_additional_reported_states() -> None:
 
 
 def test_zone_keeps_legacy_construction_and_missing_defaults() -> None:
+    """Leave new zone fields optional for older callers and responses."""
     status = ZoneStatus.from_json({**_ZONE, "Status": None})
 
     assert status == ZoneStatus(True, False)
@@ -141,9 +151,12 @@ def test_zone_keeps_legacy_construction_and_missing_defaults() -> None:
 def test_zone_rejects_malformed_additional_fields(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, field: str, value: object
 ) -> None:
+    """Reject invalid values in optional zone fields."""
     monkeypatch.setattr(client, "get_json", lambda _: [{**_ZONE, field: value}])
 
-    with pytest.raises(ArmMERequestError, match="Unexpected /api/AlarmSystem/ZoneStatus payload"):
+    with pytest.raises(
+        ArmMERequestError, match="Unexpected /api/AlarmSystem/ZoneStatus payload"
+    ):
         client.zone_status(1, 2, _PANEL_CODE, 1, session_id=_SESSION_ID)
 
 
@@ -151,6 +164,7 @@ def test_zone_rejects_malformed_additional_fields(
 def test_get_com_status_returns_typed_flags_without_changing_the_request(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, voltage: str | float | None
 ) -> None:
+    """Decode communicator flags without changing the request on the wire."""
     get_json = Mock(
         return_value={
             "AcFail": False,
@@ -170,15 +184,18 @@ def test_get_com_status_returns_typed_flags_without_changing_the_request(
     )
 
 
-@pytest.mark.parametrize("payload", [{}, {"AcFail": None, "Inputs": None, "Outputs": None}])
+@pytest.mark.parametrize(
+    "payload", [{}, {"AcFail": None, "Inputs": None, "Outputs": None}]
+)
 def test_get_com_status_keeps_legacy_defaults(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, payload: object
 ) -> None:
+    """Keep legacy communicator defaults for missing fields."""
     monkeypatch.setattr(client, "get_json", lambda _: payload)
 
-    assert client.get_com_status(1, 2, _PANEL_CODE, session_id=_SESSION_ID) == ComStatus(
-        False, [], [], None, None
-    )
+    assert client.get_com_status(
+        1, 2, _PANEL_CODE, session_id=_SESSION_ID
+    ) == ComStatus(False, [], [], None, None)
 
 
 @pytest.mark.parametrize(
@@ -198,6 +215,7 @@ def test_get_com_status_keeps_legacy_defaults(
 def test_get_com_status_rejects_bad_shapes_with_a_safe_error(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch, payload: object
 ) -> None:
+    """Reject malformed communicator data without exposing its contents."""
     monkeypatch.setattr(client, "get_json", lambda _: payload)
 
     with pytest.raises(
@@ -212,6 +230,7 @@ def test_get_com_status_rejects_bad_shapes_with_a_safe_error(
 def test_get_com_status_http_error_hides_identifiers_and_response_body(
     client: ArmMEClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Keep device identifiers and HTTP bodies out of communicator errors."""
     token_reply = requests.Response()
     token_reply.status_code = 200
     token_reply.raw = BytesIO(b'{"access_token": "fixture-only"}')

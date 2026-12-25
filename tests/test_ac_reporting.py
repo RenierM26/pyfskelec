@@ -10,6 +10,7 @@ from pyfskelec._armme_mqtt import ArmMEFeed
 
 @pytest.mark.parametrize("clear", [False, 0])
 def test_ac_report_presence_changes_equality(clear: bool | int) -> None:
+    """Distinguish an omitted AC fault flag from an explicit restoration."""
     payload = {"AwayArmed": False, "Alarmed": False}
     active = PartitionStatus.from_json({**payload, "AcFail": True})
     omitted = PartitionStatus.from_json(payload)
@@ -23,6 +24,7 @@ def test_ac_report_presence_changes_equality(clear: bool | int) -> None:
 
 
 def test_mqtt_reports_clear_ac_bit() -> None:
+    """Treat a clear MQTT AC bit as a reported false value."""
     feed = ArmMEFeed(42, "123", panel=True)
     snapshot = feed.decode("Dev/ArmMe/v1/Out/123/Panel", b'{"PST":[{"IND":1,"STA":0}]}')
     assert snapshot is not None

@@ -13,6 +13,7 @@ from .exceptions import (
     PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
+    PartitionStateRejectedError,
 )
 from .models import (
     AccountProfile,
@@ -69,6 +70,7 @@ __all__ = [
     "PanelSnapshot",
     "PanelStateUpdate",
     "PartitionAccess",
+    "PartitionStateRejectedError",
     "PartitionStatus",
     "PingResult",
     "TokenBundle",

@@ -14,7 +14,12 @@ from ._protocol import (
     panel_action_payload,
     panel_status_path,
 )
-from .exceptions import ArmMERequestError, CommandRejectedError, CommandUnconfirmedError
+from .exceptions import (
+    ArmMERequestError,
+    CommandRejectedError,
+    CommandUnconfirmedError,
+    PartitionStateRejectedError,
+)
 from .models import (
     AlarmState,
     DeviceCapability,
@@ -25,7 +30,12 @@ from .models import (
 )
 
 PartitionMode = Literal["away", "stay", "sleep", "disarm"]
-_ACTIONS = {"away": _AWAY_ARM, "stay": _STAY_ARM, "sleep": _SLEEP_ARM, "disarm": _DISARM}
+_ACTIONS = {
+    "away": _AWAY_ARM,
+    "stay": _STAY_ARM,
+    "sleep": _SLEEP_ARM,
+    "disarm": _DISARM,
+}
 # Initial read-back plus two delayed reads. An exit delay may outlast this window.
 READ_DELAYS = (0, 1, 1)
 
@@ -61,7 +71,11 @@ def control_blocked_reason(
         return "panel_not_present"
     if type(partition) is not int or not 1 <= partition <= cap.partitions:
         return "partition_not_controllable"
-    return None if device.has_partition_access(partition) else "partition_not_in_access_list"
+    return (
+        None
+        if device.has_partition_access(partition)
+        else "partition_not_in_access_list"
+    )
 
 
 def bypass_blocked_reason(cap: DeviceCapability) -> str | None:
@@ -78,9 +92,12 @@ def bypass_blocked_reason(cap: DeviceCapability) -> str | None:
 def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
     """Refuse to infer a writable transport or a partition from missing data."""
     if any(
-        type(n) is not int or n < 1 for n in (device.device_id, device.device_type_id, partition)
+        type(n) is not int or n < 1
+        for n in (device.device_id, device.device_type_id, partition)
     ):
-        raise ValueError("Device ID, device type and partition must be positive integers")
+        raise ValueError(
+            "Device ID, device type and partition must be positive integers"
+        )
     if not valid_panel_code(code):
         raise ValueError("panel_code must be a string of digits")
     if _device_blocked_reason(device) is not None:
@@ -164,7 +181,9 @@ class PartitionCommand:
         # A defaulted StayArmed1 or an omitted profile cannot rule out an active mode.
         minimum = 1 if cap.stay_arm or self.mode == "disarm" else 0
         count = max(minimum, cap.stay_arms)
-        if count > len(row) or any(row.get(f"StayArmed{i}") is None for i in range(1, count + 1)):
+        if count > len(row) or any(
+            row.get(f"StayArmed{i}") is None for i in range(1, count + 1)
+        ):
             raise ArmMERequestError("Incomplete stay mode status")
         if any(flag is None for flag in status.additional_stay_armed.values()):
             raise ArmMERequestError("Unknown stay mode status")
@@ -174,7 +193,9 @@ class PartitionCommand:
     def _check_ready(self, status: PartitionStatus, state: AlarmState) -> None:
         if self.mode == "disarm":
             if state in (AlarmState.UNKNOWN, AlarmState.ARM_FAILED):
-                raise CommandRejectedError("Cannot confirm the current armed mode")
+                raise PartitionStateRejectedError(
+                    "Cannot confirm the current armed mode", status
+                )
         elif (
             status.exit_delay
             or state == AlarmState.TRIGGERED
@@ -183,7 +204,9 @@ class PartitionCommand:
             or status.sleep_armed
             or status.active_stay_profiles
         ):
-            raise CommandRejectedError("Partition is not ready for an arm command")
+            raise PartitionStateRejectedError(
+                "Partition is not ready for an arm command", status
+            )
 
     def _matches(self, status: PartitionStatus, state: AlarmState) -> bool:
         if self.mode == "disarm":
@@ -191,7 +214,10 @@ class PartitionCommand:
         if status.reset_required:
             return False
         if self.mode == "stay":
-            return state == AlarmState.ARMED_STAY and self.stay_id in status.active_stay_profiles
+            return (
+                state == AlarmState.ARMED_STAY
+                and self.stay_id in status.active_stay_profiles
+            )
         if self.mode == "away":
             return state == AlarmState.ARMED_AWAY
         return state == AlarmState.ARMED_SLEEP
@@ -245,12 +271,16 @@ def _zero_location() -> dict[str, object]:
 
 
 def check_capability(
-    command: PartitionCommand | ZoneCommand, device: DeviceSummary, cap: DeviceCapability
+    command: PartitionCommand | ZoneCommand,
+    device: DeviceSummary,
+    cap: DeviceCapability,
 ) -> None:
-    if control_blocked_reason(device, cap, command.partition) is not None or not command.supported(
-        cap
-    ):
-        raise CommandRejectedError("Device does not advertise this operation and its status read")
+    if control_blocked_reason(
+        device, cap, command.partition
+    ) is not None or not command.supported(cap):
+        raise CommandRejectedError(
+            "Device does not advertise this operation and its status read"
+        )
 
 
 def command_payload(

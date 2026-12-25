@@ -259,7 +259,9 @@ class ArmMEClient:
 
     def _request_token(self, form: dict[str, str]) -> TokenBundle:
         try:
-            response = self.s.post(f"{self.base}/Token", data=form, timeout=self.timeout)
+            response = self.s.post(
+                f"{self.base}/Token", data=form, timeout=self.timeout
+            )
         except requests.RequestException:
             pass
         else:
@@ -283,7 +285,9 @@ class ArmMEClient:
         try:
             expiry = time.time() + bundle.expires_in - 30
         except OverflowError:
-            raise ArmMERequestError("POST /Token returned an invalid token lifetime") from None
+            raise ArmMERequestError(
+                "POST /Token returned an invalid token lifetime"
+            ) from None
         self.s.headers["Authorization"] = f"Bearer {bundle.access_token}"
         self._token = bundle
         self._exp_ts = expiry
@@ -331,7 +335,9 @@ class ArmMEClient:
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         try:
-            return self.s.request(method, self._url(path), timeout=self.timeout, **kwargs)
+            return self.s.request(
+                method, self._url(path), timeout=self.timeout, **kwargs
+            )
         except requests.RequestException as err:
             endpoint = _panel_endpoint(path)
             if endpoint is None:
@@ -396,7 +402,9 @@ class ArmMEClient:
         if response.status_code == 200:
             return
 
-        status = "409 Conflict" if response.status_code == 409 else str(response.status_code)
+        status = (
+            "409 Conflict" if response.status_code == 409 else str(response.status_code)
+        )
         endpoint = _panel_endpoint(path)
         if endpoint is not None:
             # The path and error body may contain private panel details.
@@ -459,10 +467,14 @@ class ArmMEClient:
         data = self.get_json(f"{_PROPERTIES}/{self.client_id}/{int(device_id)}")
         return _parse_panel_object(data, DeviceProperties.from_json, _PROPERTIES)
 
-    def get_device_realtime_properties(self, device_id: int) -> DeviceRealtimeProperties:
+    def get_device_realtime_properties(
+        self, device_id: int
+    ) -> DeviceRealtimeProperties:
         """Read current communicator properties without a panel code or session."""
         data = self.get_json(f"{_REALTIME_PROPERTIES}/{int(device_id)}")
-        return _parse_panel_object(data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES)
+        return _parse_panel_object(
+            data, DeviceRealtimeProperties.from_json, _REALTIME_PROPERTIES
+        )
 
     def get_company_info_for_device(self, device_id: int) -> CompanyInfo:
         """GET /api/company/GetCompanyInfoForDevice/{device_id}."""
@@ -489,8 +501,12 @@ class ArmMEClient:
 
         The panel code argument is retained for compatibility; this read does not send it.
         """
-        path = communicator_path(device_type_id, device_id, self.client_id, session_id, rep)
-        return _parse_panel_object(self.get_json(path), ComStatus.from_json, _COM_STATUS)
+        path = communicator_path(
+            device_type_id, device_id, self.client_id, session_id, rep
+        )
+        return _parse_panel_object(
+            self.get_json(path), ComStatus.from_json, _COM_STATUS
+        )
 
     def get_app_versions(self) -> AppVersionInfo:
         """GET /api/Maintenance/AllAppVersions/{client_id}."""
@@ -511,7 +527,9 @@ class ArmMEClient:
         }
         endpoint = "/api/Push/RegisterPhone"
         return _parse_panel_object(
-            self.post_json(endpoint, payload=payload), OperationResult.from_json, endpoint
+            self.post_json(endpoint, payload=payload),
+            OperationResult.from_json,
+            endpoint,
         )
 
     # ---------- Domain: device connection ----------
@@ -519,7 +537,9 @@ class ArmMEClient:
     def ping_device(self, device_id: int) -> PingResult:
         """GET /api/DeviceConnection/ping/{device_id}."""
         data = self.get_json(f"/api/DeviceConnection/ping/{int(device_id)}")
-        return _parse_panel_object(data, PingResult.from_json, "/api/DeviceConnection/ping")
+        return _parse_panel_object(
+            data, PingResult.from_json, "/api/DeviceConnection/ping"
+        )
 
     def open_connection(
         self,
@@ -563,7 +583,9 @@ class ArmMEClient:
                     require_close(self.close_connection(device_id))
                 raise
 
-    def _session_post(self, path: str, payload: dict[str, object]) -> tuple[int, object]:
+    def _session_post(
+        self, path: str, payload: dict[str, object]
+    ) -> tuple[int, object]:
         """Dispatch a managed session request once, with no redirect or refresh."""
         try:
             response = self._send("POST", path, json=payload, allow_redirects=False)
@@ -572,7 +594,12 @@ class ArmMEClient:
             return 200, response.json()
         except PanelOpenNotSentError:
             raise
-        except (ArmMERequestError, requests.RequestException, ValueError, RecursionError):
+        except (
+            ArmMERequestError,
+            requests.RequestException,
+            ValueError,
+            RecursionError,
+        ):
             pass
         raise PanelSessionError(f"{path} not confirmed")
 
@@ -632,7 +659,10 @@ class ArmMEClient:
             device_type_id, device_id, panel_code, self.client_id, session_id, rep
         )
         return _parse_panel_status(
-            self.get_json(path), PartitionStatus.from_json, _PARTITION_STATUS, panel_code
+            self.get_json(path),
+            PartitionStatus.from_json,
+            _PARTITION_STATUS,
+            panel_code,
         )
 
     def zone_status(
@@ -679,7 +709,13 @@ class ArmMEClient:
         if type(bypass) is not bool:
             raise ValueError("bypass must be a boolean")
         payload = panel_action_payload(
-            device_type_id, device_id, panel_code, partition, self.client_id, session_id, rep
+            device_type_id,
+            device_id,
+            panel_code,
+            partition,
+            self.client_id,
+            session_id,
+            rep,
         )
         payload.update(ZoneId=int(zone), State=bypass)
         if longitude is not None:
@@ -689,7 +725,9 @@ class ArmMEClient:
         if accuracy is not None:
             payload["Accuracy"] = float(accuracy)
         data = self.post_json(_ZONE_BYPASS, payload=payload)
-        return _parse_panel_object(data, OperationResult.from_json, _ZONE_BYPASS, panel_code)
+        return _parse_panel_object(
+            data, OperationResult.from_json, _ZONE_BYPASS, panel_code
+        )
 
     def bypass_zone(
         self,
@@ -734,7 +772,9 @@ class ArmMEClient:
             "MobileDeviceId": mobile_device_id,
             "MobileClientId": self.client_id,
         }
-        data = self.post_json("/api/Push/GetDeviceNotificationSubscriptions", payload=payload)
+        data = self.post_json(
+            "/api/Push/GetDeviceNotificationSubscriptions", payload=payload
+        )
         if not isinstance(data, dict):
             raise ArmMERequestError(
                 f"Unexpected device notification subscriptions payload: {data!r}"
@@ -794,7 +834,9 @@ class ArmMEClient:
         }
         if partition_filter is not None:
             payload["PartitionFilter"] = [int(x) for x in partition_filter]
-        response = self.post("/api/Push/SetDeviceNotificationSubscriptions", json=payload)
+        response = self.post(
+            "/api/Push/SetDeviceNotificationSubscriptions", json=payload
+        )
         if response.status_code != 200:
             raise ArmMERequestError(
                 "POST /api/Push/SetDeviceNotificationSubscriptions -> "
@@ -805,7 +847,9 @@ class ArmMEClient:
         """GET /api/Account/Subscriptions/list for the current user."""
         data = self.get_json("/api/Account/Subscriptions/list")
         if not isinstance(data, dict):
-            raise ArmMERequestError(f"Unexpected account subscriptions payload: {data!r}")
+            raise ArmMERequestError(
+                f"Unexpected account subscriptions payload: {data!r}"
+            )
         return AccountSubscriptions.from_json(data)
 
     def rename_zone(
@@ -865,10 +909,18 @@ class ArmMEClient:
     ) -> OperationResult:
         """POST /api/AlarmSystem/AwayArm to arm the panel in away mode."""
         payload = panel_action_payload(
-            device_type_id, device_id, panel_code, partition, self.client_id, session_id, rep
+            device_type_id,
+            device_id,
+            panel_code,
+            partition,
+            self.client_id,
+            session_id,
+            rep,
         )
         data = self.post_json(_AWAY_ARM, payload=payload)
-        return _parse_panel_object(data, OperationResult.from_json, _AWAY_ARM, panel_code)
+        return _parse_panel_object(
+            data, OperationResult.from_json, _AWAY_ARM, panel_code
+        )
 
     def disarm(
         self,
@@ -882,7 +934,13 @@ class ArmMEClient:
     ) -> OperationResult:
         """POST /api/AlarmSystem/Disarm to disarm the panel."""
         payload = panel_action_payload(
-            device_type_id, device_id, panel_code, partition, self.client_id, session_id, rep
+            device_type_id,
+            device_id,
+            panel_code,
+            partition,
+            self.client_id,
+            session_id,
+            rep,
         )
         data = self.post_json(_DISARM, payload=payload)
         return _parse_panel_object(data, OperationResult.from_json, _DISARM, panel_code)
@@ -900,11 +958,19 @@ class ArmMEClient:
     ) -> OperationResult:
         """POST /api/AlarmSystem/StayArm to arm the panel in stay mode."""
         payload = panel_action_payload(
-            device_type_id, device_id, panel_code, partition, self.client_id, session_id, rep
+            device_type_id,
+            device_id,
+            panel_code,
+            partition,
+            self.client_id,
+            session_id,
+            rep,
         )
         payload["StayId"] = int(stay_id)
         data = self.post_json(_STAY_ARM, payload=payload)
-        return _parse_panel_object(data, OperationResult.from_json, _STAY_ARM, panel_code)
+        return _parse_panel_object(
+            data, OperationResult.from_json, _STAY_ARM, panel_code
+        )
 
     # ---------- Verified HTTPS controls ----------
 
@@ -918,7 +984,9 @@ class ArmMEClient:
         stay_id: int = 1,
     ) -> PartitionStatus:
         """Set away, stay, sleep or disarm and return the confirmed partition state."""
-        result = self._control(device, panel_code, PartitionCommand(partition, mode, stay_id))
+        result = self._control(
+            device, panel_code, PartitionCommand(partition, mode, stay_id)
+        )
         assert isinstance(result, PartitionStatus)
         return result
 
@@ -944,7 +1012,12 @@ class ArmMEClient:
                 raise ArmMEAuthError("ArmME rejected the panel credentials")
             if response.status_code == 200:
                 return response.json()
-        except (ArmMERequestError, requests.RequestException, ValueError, RecursionError):
+        except (
+            ArmMERequestError,
+            requests.RequestException,
+            ValueError,
+            RecursionError,
+        ):
             pass
         raise CommandUnconfirmedError("Command acknowledgement unavailable")
 
@@ -1045,7 +1118,9 @@ class ArmMEClient:
                 if not body_failed or not preserve_body_error:
                     raise
                 # Preserve the caller's original exception in public panel_session.
-                logger.warning("Could not confirm closing connection for device %s", device_id)
+                logger.warning(
+                    "Could not confirm closing connection for device %s", device_id
+                )
 
     def read_snapshot(
         self, device: DeviceSummary, panel_code: str, *, partition: int = 1
@@ -1072,7 +1147,9 @@ class ArmMEClient:
         partitions = self.partition_status_all(*request_args, session_id=session_id)
         if isinstance(partitions, ApiFailure):
             raise ArmMERequestError("Panel snapshot partition status is unavailable")
-        zones = self.zone_status(*request_args, partition=partition, session_id=session_id)
+        zones = self.zone_status(
+            *request_args, partition=partition, session_id=session_id
+        )
         if isinstance(zones, ApiFailure):
             raise ArmMERequestError("Panel snapshot zone status is unavailable")
         communicator = self.get_com_status(*request_args, session_id=session_id)
@@ -1092,7 +1169,9 @@ class ArmMEClient:
     ) -> Iterator[PanelStateUpdate]:
         """Poll over HTTPS, yielding only status changes or availability transitions."""
         if not 0 < interval <= max_backoff <= TIMEOUT_MAX:
-            raise ValueError(f"Require 0 < interval <= max_backoff <= {TIMEOUT_MAX} seconds")
+            raise ValueError(
+                f"Require 0 < interval <= max_backoff <= {TIMEOUT_MAX} seconds"
+            )
 
         stop = stop_event if stop_event is not None else Event()
         delay = interval
@@ -1161,10 +1240,15 @@ class ArmMEClient:
                 return
 
         logger.warning("Zone status failure detected, attempting reconnection")
-        with self.panel_session(device, panel_code, app_version=app_version) as (sid, _):
+        with self.panel_session(device, panel_code, app_version=app_version) as (
+            sid,
+            _,
+        ):
             self._log_panel_status(device, panel_code, sid)
 
-    def _log_panel_status(self, device: DeviceSummary, panel_code: str, session_id: str) -> None:
+    def _log_panel_status(
+        self, device: DeviceSummary, panel_code: str, session_id: str
+    ) -> None:
         com_status = self.get_com_status(
             device.device_type_id,
             device.device_id,

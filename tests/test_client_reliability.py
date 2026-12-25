@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import partial
 from io import BytesIO
 import json
 import traceback
@@ -56,8 +57,11 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ArmMEClient, Mo
 
 @pytest.fixture
 def authorized(transport: tuple[ArmMEClient, Mock]) -> tuple[ArmMEClient, Mock]:
+    """Supply a signed-in client with a mocked request transport."""
     client, request = transport
-    request.side_effect = [_reply({"access_token": _SECRET, "refresh_token": "fixture-refresh"})]
+    request.side_effect = [
+        _reply({"access_token": _SECRET, "refresh_token": "fixture-refresh"})
+    ]
     client.login_password("fixture-user", "unused")
     request.reset_mock()
     return client, request
@@ -70,6 +74,7 @@ def _assert_no_credential(error: Exception) -> None:
 def test_only_connect_timeout_proves_open_was_unsent(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Only classify a connect timeout as a definitely unsent Open."""
     client, request = authorized
     request.side_effect = [
         requests.ConnectTimeout(_SECRET),
@@ -95,16 +100,21 @@ def test_only_connect_timeout_proves_open_was_unsent(
 def test_invalid_grant_requests_reauthentication(
     authorized: tuple[ArmMEClient, Mock], refresh: bool
 ) -> None:
+    """Prompt for new credentials on an invalid login or refresh grant."""
     client, request = authorized
     request.side_effect = [
-        _reply({"error": "invalid_grant", "error_description": f"Rejected {_SECRET}"}, 400)
+        _reply(
+            {"error": "invalid_grant", "error_description": f"Rejected {_SECRET}"}, 400
+        )
     ]
 
+    authenticate = (
+        client.refresh
+        if refresh
+        else partial(client.login_password, "fixture-user", _SECRET)
+    )
     with pytest.raises(ArmMEAuthError, match="invalid_grant") as error:
-        if refresh:
-            client.refresh()
-        else:
-            client.login_password("fixture-user", _SECRET)
+        authenticate()
 
     _assert_no_credential(error.value)
     assert client.s.headers["Authorization"] == f"Bearer {_SECRET}"
@@ -123,6 +133,7 @@ def test_invalid_grant_requests_reauthentication(
 def test_other_token_http_errors_are_request_errors_without_remote_details(
     transport: tuple[ArmMEClient, Mock], status: int, payload: object
 ) -> None:
+    """Report other token HTTP failures without including the server body."""
     client, request = transport
     request.side_effect = [_reply(payload, status)]
 
@@ -134,6 +145,7 @@ def test_other_token_http_errors_are_request_errors_without_remote_details(
 
 
 def test_token_transport_error_is_safe(transport: tuple[ArmMEClient, Mock]) -> None:
+    """Keep credentials out of token transport errors."""
     client, request = transport
     request.side_effect = requests.Timeout(f"Timed out while handling {_SECRET}")
 
@@ -155,19 +167,32 @@ def _token_state(client: ArmMEClient) -> tuple[object, float, object]:
         pytest.param({}, id="no-access-token"),
         pytest.param({"access_token": ""}, id="empty-access-token"),
         pytest.param({"access_token": 7}, id="non-string-access-token"),
-        pytest.param({"access_token": f"{_SECRET}\ninvalid"}, id="invalid-header-value"),
-        pytest.param({"access_token": "new", "refresh_token": 7}, id="non-string-refresh-token"),
-        pytest.param({"access_token": "new", "token_type": "unsupported"}, id="unsupported-type"),
-        pytest.param({"access_token": "new", "expires_in": _SECRET}, id="malformed-lifetime"),
-        pytest.param({"access_token": "new", "expires_in": True}, id="boolean-lifetime"),
+        pytest.param(
+            {"access_token": f"{_SECRET}\ninvalid"}, id="invalid-header-value"
+        ),
+        pytest.param(
+            {"access_token": "new", "refresh_token": 7}, id="non-string-refresh-token"
+        ),
+        pytest.param(
+            {"access_token": "new", "token_type": "unsupported"}, id="unsupported-type"
+        ),
+        pytest.param(
+            {"access_token": "new", "expires_in": _SECRET}, id="malformed-lifetime"
+        ),
+        pytest.param(
+            {"access_token": "new", "expires_in": True}, id="boolean-lifetime"
+        ),
         pytest.param({"access_token": "new", "expires_in": 0}, id="expired-on-arrival"),
-        pytest.param({"access_token": "new", "expires_in": 10**400}, id="lifetime-overflow"),
+        pytest.param(
+            {"access_token": "new", "expires_in": 10**400}, id="lifetime-overflow"
+        ),
         pytest.param(f"not valid JSON: {_SECRET}", id="invalid-json"),
     ],
 )
 def test_failed_refresh_preserves_the_installed_state(
     authorized: tuple[ArmMEClient, Mock], payload: object
 ) -> None:
+    """Preserve working tokens and headers when refresh fails."""
     client, request = authorized
     before = _token_state(client)
     request.side_effect = [_reply(payload)]
@@ -187,6 +212,7 @@ def test_failed_refresh_preserves_the_installed_state(
 def test_valid_refresh_keeps_defaults_and_rotates_tokens_when_returned(
     authorized: tuple[ArmMEClient, Mock], refresh_token: str | None
 ) -> None:
+    """Retain token defaults unless the server supplies replacements."""
     client, request = authorized
     payload = {"access_token": "new-access", "expires_in": "3600"}
     if refresh_token is not None:
@@ -202,9 +228,14 @@ def test_valid_refresh_keeps_defaults_and_rotates_tokens_when_returned(
     assert request.call_args.kwargs["data"]["refresh_token"] == "fixture-refresh"
 
 
-def test_token_representation_omits_credentials(authorized: tuple[ArmMEClient, Mock]) -> None:
+def test_token_representation_omits_credentials(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    """Keep secrets out of the token object's representation."""
     client, request = authorized
-    request.side_effect = [_reply({"access_token": _SECRET, "refresh_token": "fixture-refresh"})]
+    request.side_effect = [
+        _reply({"access_token": _SECRET, "refresh_token": "fixture-refresh"})
+    ]
 
     bundle = client.refresh()
 
@@ -228,6 +259,7 @@ def test_token_representation_omits_credentials(authorized: tuple[ArmMEClient, M
 def test_partition_states_reject_missing_or_invalid_flags(
     authorized: tuple[ArmMEClient, Mock], row: object
 ) -> None:
+    """Reject partitions missing required flags or reporting invalid values."""
     client, request = authorized
     request.side_effect = [_reply([row])]
 
@@ -248,6 +280,7 @@ def test_partition_states_reject_missing_or_invalid_flags(
 def test_zone_states_reject_missing_or_invalid_flags(
     authorized: tuple[ArmMEClient, Mock], row: object
 ) -> None:
+    """Reject zone rows with absent or invalid required flags."""
     client, request = authorized
     request.side_effect = [_reply([row])]
 
@@ -258,6 +291,7 @@ def test_zone_states_reject_missing_or_invalid_flags(
 def test_reported_booleans_and_binary_integers_are_preserved(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Decode boolean and binary integer flags without losing false values."""
     client, request = authorized
     request.side_effect = [
         _reply([{"AwayArmed": 0, "StayArmed1": 1, "Alarmed": False}]),
@@ -265,7 +299,9 @@ def test_reported_booleans_and_binary_integers_are_preserved(
     ]
 
     assert client.partition_status_all(1, 2, "fixture-code", session_id=_SESSION) == [
-        PartitionStatus(ac_fail=False, away_armed=False, stay_armed1=True, alarmed=False)
+        PartitionStatus(
+            ac_fail=False, away_armed=False, stay_armed1=True, alarmed=False
+        )
     ]
     assert client.zone_status(1, 2, "fixture-code", 1, session_id=_SESSION) == [
         ZoneStatus(is_active=True, bypassed=False)
@@ -273,13 +309,18 @@ def test_reported_booleans_and_binary_integers_are_preserved(
 
 
 def _operations(request: Mock) -> list[str]:
-    return [urlsplit(call.args[1]).path.split("/")[3] for call in request.call_args_list]
+    return [
+        urlsplit(call.args[1]).path.split("/")[3] for call in request.call_args_list
+    ]
 
 
-@pytest.mark.parametrize("result", [{"Succeeded": False}, {"Succeeded": "false"}, {"SS1": 0.0}])
+@pytest.mark.parametrize(
+    "result", [{"Succeeded": False}, {"Succeeded": "false"}, {"SS1": 0.0}]
+)
 def test_unconfirmed_open_never_starts_polling_or_cleanup(
     authorized: tuple[ArmMEClient, Mock], result: object
 ) -> None:
+    """Never read or close a session whose Open was not confirmed."""
     client, request = authorized
     request.side_effect = [_reply(result)]
 
@@ -293,6 +334,7 @@ def test_unconfirmed_open_never_starts_polling_or_cleanup(
 def test_mid_poll_error_closes_the_session_without_masking_the_failure(
     authorized: tuple[ArmMEClient, Mock], close_status: int
 ) -> None:
+    """Close after a failed poll and preserve the original read error."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True}),
@@ -309,6 +351,7 @@ def test_mid_poll_error_closes_the_session_without_masking_the_failure(
 def test_close_failure_is_visible_when_poll_otherwise_succeeds(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Report a Close failure even if all status reads succeeded."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True}),
@@ -325,10 +368,13 @@ def test_close_failure_is_visible_when_poll_otherwise_succeeds(
     assert _operations(request).count("Close") == 1
 
 
-@pytest.mark.parametrize("reopen", [False, True], ids=["rejected-reopen", "successful-reopen"])
+@pytest.mark.parametrize(
+    "reopen", [False, True], ids=["rejected-reopen", "successful-reopen"]
+)
 def test_zone_failure_closes_only_sessions_that_opened(
     authorized: tuple[ArmMEClient, Mock], reopen: bool
 ) -> None:
+    """Clean up after a failed zone read only if Open succeeded."""
     client, request = authorized
     prefix = ["Open", "GetDeviceProperties", "ZoneStatus", "Close", "Open"]
     replies = [
@@ -346,7 +392,11 @@ def test_zone_failure_closes_only_sessions_that_opened(
         return
 
     replies.extend(
-        [_reply({}), _reply([{"AwayArmed": True, "Alarmed": False}]), _reply({"Succeeded": True})]
+        [
+            _reply({}),
+            _reply([{"AwayArmed": True, "Alarmed": False}]),
+            _reply({"Succeeded": True}),
+        ]
     )
     request.side_effect = replies
     client.poll_loop(_DEVICE, "fixture-code", session_id=_SESSION)
@@ -357,6 +407,7 @@ def test_zone_failure_closes_only_sessions_that_opened(
 def test_unconfirmed_close_fails_an_otherwise_successful_poll(
     authorized: tuple[ArmMEClient, Mock], succeeded: object
 ) -> None:
+    """Do not return a successful poll when Close is uncertain."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True}),
@@ -381,7 +432,10 @@ def test_unconfirmed_close_fails_an_otherwise_successful_poll(
     ]
 
 
-def test_rejected_close_prevents_reconnection(authorized: tuple[ArmMEClient, Mock]) -> None:
+def test_rejected_close_prevents_reconnection(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    """Block the next connection after an explicit Close refusal."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True}),
@@ -399,7 +453,12 @@ def test_rejected_close_prevents_reconnection(authorized: tuple[ArmMEClient, Moc
         client.poll_loop(_DEVICE, "fixture-code", session_id=_SESSION)
 
     _assert_no_credential(exc.value)
-    assert _operations(request) == ["Open", "GetDeviceProperties", "ZoneStatus", "Close"]
+    assert _operations(request) == [
+        "Open",
+        "GetDeviceProperties",
+        "ZoneStatus",
+        "Close",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -413,11 +472,20 @@ def test_rejected_close_prevents_reconnection(authorized: tuple[ArmMEClient, Moc
         {"Succeeded": True, "CustomErrorCode": [_SECRET]},
         f"not JSON: {_SECRET}",
     ],
-    ids=["null", "array", "missing-flag", "numeric-flag", "string-flag", "bad-code", "bad-json"],
+    ids=[
+        "null",
+        "array",
+        "missing-flag",
+        "numeric-flag",
+        "string-flag",
+        "bad-code",
+        "bad-json",
+    ],
 )
 def test_close_connection_rejects_malformed_acknowledgements(
     authorized: tuple[ArmMEClient, Mock], payload: object
 ) -> None:
+    """Reject malformed Close replies rather than guessing success."""
     client, request = authorized
     request.side_effect = [_reply(payload)]
 
@@ -432,6 +500,7 @@ def test_close_connection_rejects_malformed_acknowledgements(
 def test_close_connection_preserves_reported_result(
     authorized: tuple[ArmMEClient, Mock], succeeded: bool
 ) -> None:
+    """Preserve the boolean result the panel returned for Close."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": succeeded, "Message": "fixture", "CustomErrorCode": 5})
@@ -454,6 +523,7 @@ def test_close_connection_preserves_reported_result(
 def test_panel_session_yields_confirmed_open_and_closes(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Yield the confirmed Open result and close when the context exits."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True, "VersionNumber": "fixture-firmware"}),
@@ -477,7 +547,11 @@ def test_panel_session_yields_confirmed_open_and_closes(
     assert _operations(request) == ["Open", "Close"]
     open_payload = request.call_args_list[0].kwargs["json"]
     assert json.loads(open_payload["data"]) == {"appVersion": "fixture-version"}
-    assert (open_payload["Longitude"], open_payload["Latitude"], open_payload["Accuracy"]) == (
+    assert (
+        open_payload["Longitude"],
+        open_payload["Latitude"],
+        open_payload["Accuracy"],
+    ) == (
         1.0,
         2.0,
         3.0,
@@ -487,6 +561,7 @@ def test_panel_session_yields_confirmed_open_and_closes(
 def test_panel_session_preserves_body_error_when_close_is_rejected(
     authorized: tuple[ArmMEClient, Mock], caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Keep the context body error visible if Close also fails."""
     client, request = authorized
     request.side_effect = [
         _reply({"Succeeded": True}),
@@ -509,6 +584,7 @@ def test_panel_session_preserves_body_error_when_close_is_rejected(
 def test_panel_session_does_not_close_an_unconfirmed_open(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Skip cleanup when entering the session failed."""
     client, request = authorized
     request.side_effect = [_reply({"Succeeded": False})]
 

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .models import PartitionStatus
+
 
 class ArmMEError(Exception):
     """Base exception for PyFskElec client failures."""
@@ -25,6 +30,15 @@ class PanelSessionError(ArmMERequestError):
 
 class CommandRejectedError(ArmMERequestError):
     """The device does not support the requested operation or explicitly rejected it."""
+
+
+class PartitionStateRejectedError(CommandRejectedError):
+    """A pre-write state check refused the operation. No command was sent."""
+
+    def __init__(self, message: str, status: PartitionStatus) -> None:
+        """Keep the pre-write observation separate from the public error text."""
+        super().__init__(message)
+        self.status = status
 
 
 class PanelOpenRejectedError(CommandRejectedError):

@@ -13,7 +13,6 @@ import string
 import struct
 from threading import TIMEOUT_MAX, Event
 from time import monotonic
-from typing import Generic, TypeVar
 
 from ._armme_mqtt import (
     ArmMEFeed,
@@ -49,7 +48,6 @@ __all__ = [
 
 _LOOP_INTERVAL = 0.25
 _PANEL_RENEW_AFTER = 170.0  # ArmME 5.2.9 checkMQTTPanelConnectionLifeCycle
-_State = TypeVar("_State", PanelSnapshot, ArmMEMqttSnapshot)
 
 
 @dataclass(frozen=True)
@@ -66,16 +64,16 @@ class MqttBroker:
 
 
 @dataclass
-class _Subscription(Generic[_State]):
+class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
     topics: tuple[str, ...] = field(repr=False)
-    decode: Callable[[str, bytes], _State | None]
+    decode: Callable[[str, bytes], State | None]
     accept_retained: bool = False
     qos: int = 1
     session: _ArmMESession | None = field(default=None, repr=False)
     mid: int | None = None
     ready: bool = False
     error: str | None = None
-    latest: _State | None = None
+    latest: State | None = None
 
     def connected(
         self,
@@ -102,12 +100,16 @@ class _Subscription(Generic[_State]):
     ) -> None:
         if mid != self.mid:
             return
-        if len(reasons) != len(self.topics) or any(reason.is_failure for reason in reasons):
+        if len(reasons) != len(self.topics) or any(
+            reason.is_failure for reason in reasons
+        ):
             self.error = "MQTT broker did not accept all requested topics"
             return
         self.ready = True
 
-    def message(self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage) -> None:
+    def message(
+        self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage
+    ) -> None:
         if (
             self.mid is None
             or (self.session is not None and not self.session.started)
@@ -142,7 +144,11 @@ def _configure(broker: MqttBroker, timeout: float, *, websockets: bool) -> mqtt.
     if broker.password is not None and broker.username is None:
         raise ValueError("MQTT username is required when a password is supplied")
 
-    context = broker.tls_context if broker.tls_context is not None else ssl.create_default_context()
+    context = (
+        broker.tls_context
+        if broker.tls_context is not None
+        else ssl.create_default_context()
+    )
     if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
         raise ValueError("MQTT TLS requires certificate and hostname verification")
     try:
@@ -181,17 +187,19 @@ def _poll(client: mqtt.Client, timeout: float) -> bool:
         return False
 
 
-def _updates(
-    client: mqtt.Client, subscription: _Subscription[_State], stop: Event, timeout: float
-) -> Generator[_State, None, bool]:
+def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
+    client: mqtt.Client, subscription: _Subscription[State], stop: Event, timeout: float
+) -> Generator[State, None, bool]:
     deadline = monotonic() + timeout
-    previous: _State | None = None
+    previous: State | None = None
     while not stop.is_set():
         wait = _LOOP_INTERVAL
         if previous is None:
             remaining = deadline - monotonic()
             if remaining <= 0:
-                raise ArmMERequestError("Timed out waiting for the initial MQTT panel state")
+                raise ArmMERequestError(
+                    "Timed out waiting for the initial MQTT panel state"
+                )
             wait = min(wait, remaining)
 
         connected = _poll(client, wait)
@@ -201,13 +209,17 @@ def _updates(
             raise ArmMERequestError(subscription.error)
         if not connected:
             if previous is None:
-                raise ArmMERequestError("MQTT disconnected before the initial panel state")
+                raise ArmMERequestError(
+                    "MQTT disconnected before the initial panel state"
+                )
             return True
 
         if not subscription.ready:
             continue
         if subscription.session is not None:
-            subscription.session.service(client, timeout, has_state=previous is not None)
+            subscription.session.service(
+                client, timeout, has_state=previous is not None
+            )
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
             previous = deepcopy(snapshot)
@@ -215,14 +227,14 @@ def _updates(
     return False
 
 
-def _stream(
+def _stream[State: (PanelSnapshot, ArmMEMqttSnapshot)](
     broker: MqttBroker,
-    subscription: _Subscription[_State],
+    subscription: _Subscription[State],
     stop: Event,
     timeout: float,
     *,
     websockets: bool = False,
-) -> Generator[_State | None, None, None]:
+) -> Generator[State | None]:
     if not 0 < timeout <= TIMEOUT_MAX:
         raise ValueError(f"Require 0 < MQTT timeout <= {TIMEOUT_MAX} seconds")
     if stop.is_set():
@@ -251,7 +263,7 @@ def watch_mqtt_panel(
     timeout: float = 10.0,
     accept_retained: bool = False,
     stop_event: Event | None = None,
-) -> Generator[PanelStateUpdate, None, None]:
+) -> Generator[PanelStateUpdate]:
     """Subscribe to known topics and yield distinct snapshots for the selected panel.
 
     The decoder returns a complete snapshot or None to ignore a message.
@@ -265,8 +277,15 @@ def watch_mqtt_panel(
         or len(set(topics)) != len(topics)
         or any(not topic or any(char in topic for char in "#+\0") for topic in topics)
     ):
-        raise ValueError("MQTT topics must be unique, nonempty exact names without wildcards")
-    if type(device_id) is not int or device_id < 1 or type(partition) is not int or partition < 1:
+        raise ValueError(
+            "MQTT topics must be unique, nonempty exact names without wildcards"
+        )
+    if (
+        type(device_id) is not int
+        or device_id < 1
+        or type(partition) is not int
+        or partition < 1
+    ):
         raise ValueError("MQTT device ID and partition must be positive integers")
 
     def checked(topic: str, payload: bytes) -> PanelSnapshot | None:
@@ -285,7 +304,9 @@ def watch_mqtt_panel(
             yield PanelStateUpdate(snapshot)
 
 
-def _armme_broker(device: DeviceSummary, email: str, password: str) -> tuple[str, MqttBroker]:
+def _armme_broker(
+    device: DeviceSummary, email: str, password: str
+) -> tuple[str, MqttBroker]:
     if device.is_rest is not False or device.enabled is not True:
         raise ValueError("ArmME MQTT requires an enabled device with IsRest=false")
     if type(device.device_id) is not int or device.device_id < 1:
@@ -299,7 +320,9 @@ def _armme_broker(device: DeviceSummary, email: str, password: str) -> tuple[str
         raise ValueError("ArmME MQTT requires account email and password")
     # Use a fresh five-character suffix, not the phone's session ID:
     # a duplicate client ID would evict the mobile client.
-    suffix = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(5))
+    suffix = "".join(
+        secrets.choice(string.ascii_letters + string.digits) for _ in range(5)
+    )
     return serial, MqttBroker(
         "ingress.srnservices.net",
         port=8084,
@@ -365,7 +388,7 @@ def watch_armme_panel(
     timeout: float = 15.0,
     reconnect_delay: float | None = None,
     stop_event: Event | None = None,
-) -> Generator[ArmMEMqttUpdate, None, None]:
+) -> Generator[ArmMEMqttUpdate]:
     """Watch ArmME v1 over verified WSS for an explicitly non-REST device.
 
     Pass a panel code for live partition and zone status, or None to request
@@ -387,7 +410,9 @@ def watch_armme_panel(
         feed = ArmMEFeed(device.device_id, serial, panel=panel_code is not None)
         session = _ArmMESession(feed, panel_code)
         subscription = _Subscription(feed.topics, feed.decode, qos=0, session=session)
-        with closing(_stream(broker, subscription, stop, timeout, websockets=True)) as stream:
+        with closing(
+            _stream(broker, subscription, stop, timeout, websockets=True)
+        ) as stream:
             for snapshot in stream:
                 # Keep caller mutations out of the per-connection delta cache.
                 yield ArmMEMqttUpdate(deepcopy(snapshot))

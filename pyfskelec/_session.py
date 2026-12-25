@@ -28,7 +28,9 @@ class PanelSessions:
 
     def check(self, device_id: int) -> None:
         if device_id in self._pending:
-            raise PanelSessionError("Previous panel session unconfirmed; refusing to reopen")
+            raise PanelSessionError(
+                "Previous panel session unconfirmed; refusing to reopen"
+            )
 
     def begin(self, device_id: int) -> None:
         self.check(device_id)
@@ -55,11 +57,17 @@ class PanelSessions:
                 if not accepted:
                     self._pending.discard(device_id)
                 return data
-        raise PanelSessionError(f"POST {_OPEN_CONNECTION} -> {status}: open not confirmed")
+        raise PanelSessionError(
+            f"POST {_OPEN_CONNECTION} -> {status}: open not confirmed"
+        )
 
     def closed(self, device_id: int, status: int, data: object) -> OperationResult:
         """The close protocol requires a JSON boolean, not integer flags."""
-        if status == 200 and isinstance(data, dict) and type(data.get("Succeeded")) is bool:
+        if (
+            status == 200
+            and isinstance(data, dict)
+            and type(data.get("Succeeded")) is bool
+        ):
             try:
                 result = OperationResult.from_json(data)
             except (TypeError, ValueError, OverflowError):
@@ -68,21 +76,29 @@ class PanelSessions:
                 if result.succeeded:
                     self._pending.discard(device_id)
                 return result
-        raise PanelSessionError(f"POST {_CLOSE_CONNECTION} -> {status}: close error, not confirmed")
+        raise PanelSessionError(
+            f"POST {_CLOSE_CONNECTION} -> {status}: close error, not confirmed"
+        )
 
 
 def require_open(accepted: bool) -> None:
     if not accepted:
-        raise PanelOpenRejectedError(f"POST {_OPEN_CONNECTION} rejected: session not confirmed")
+        raise PanelOpenRejectedError(
+            f"POST {_OPEN_CONNECTION} rejected: session not confirmed"
+        )
 
 
 def require_close(result: OperationResult) -> None:
     if not result.succeeded:
-        raise PanelSessionError(f"POST {_CLOSE_CONNECTION}: session close not confirmed")
+        raise PanelSessionError(
+            f"POST {_CLOSE_CONNECTION}: session close not confirmed"
+        )
 
 
 def parse_open_info(data: dict[str, Any], code: str) -> DeviceOpenInfo:
     info = _parse_panel_object(data, DeviceOpenInfo.from_json, _OPEN_CONNECTION, code)
-    if any(value is not None and not math.isfinite(value) for value in (info.ss1, info.ss2)):
+    if any(
+        value is not None and not math.isfinite(value) for value in (info.ss1, info.ss2)
+    ):
         raise ArmMERequestError("Invalid panel signal")
     return info

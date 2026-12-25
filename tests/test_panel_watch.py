@@ -76,12 +76,15 @@ def authorized(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ArmMEClient, M
 
 
 def _calls(request: Mock) -> list[tuple[str, str]]:
-    return [(call.args[0], urlsplit(call.args[1]).path) for call in request.call_args_list]
+    return [
+        (call.args[0], urlsplit(call.args[1]).path) for call in request.call_args_list
+    ]
 
 
 def test_read_snapshot_uses_one_session_for_ordered_complete_status(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Read all requested status sections in order within one session."""
     client, request = authorized
     request.side_effect = _sample(active=True)
 
@@ -105,10 +108,13 @@ def test_read_snapshot_uses_one_session_for_ordered_complete_status(
     ]
 
 
-@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["partitions", "zones", "communicator"])
+@pytest.mark.parametrize(
+    "failed_read", [1, 2, 3], ids=["partitions", "zones", "communicator"]
+)
 def test_read_snapshot_rejects_failed_sections_and_closes(
     authorized: tuple[ArmMEClient, Mock], failed_read: int
 ) -> None:
+    """Close the session if any required snapshot section fails."""
     client, request = authorized
     responses = _sample()
     request.side_effect = [
@@ -128,6 +134,7 @@ def test_read_snapshot_rejects_failed_sections_and_closes(
 def test_watch_deduplicates_state_and_unavailability_then_reports_recovery(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Suppress repeated states and outages but report the first recovery."""
     client, request = authorized
     failed = [
         _response({"Succeeded": True}),
@@ -154,7 +161,9 @@ def test_watch_deduplicates_state_and_unavailability_then_reports_recovery(
     ]
     stop = _StopAfterWaits(8)
 
-    updates = list(client.watch_panel(_DEVICE, _CODE, interval=2, max_backoff=5, stop_event=stop))
+    updates = list(
+        client.watch_panel(_DEVICE, _CODE, interval=2, max_backoff=5, stop_event=stop)
+    )
 
     assert [update.available for update in updates] == [True, True, False, True]
     assert updates[0].snapshot is not None
@@ -171,6 +180,7 @@ def test_watch_deduplicates_state_and_unavailability_then_reports_recovery(
 def test_watch_reports_unavailable_before_the_first_good_sample(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Report an outage even before the first successful reading."""
     client, request = authorized
     request.side_effect = [
         _response({"Succeeded": True}),
@@ -187,6 +197,7 @@ def test_watch_reports_unavailable_before_the_first_good_sample(
 def test_watch_does_not_share_mutable_sample_data_with_its_comparison_state(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Keep caller mutations out of the watcher's comparison baseline."""
     client, request = authorized
     request.side_effect = [*_sample(), *_sample()]
     watcher = client.watch_panel(_DEVICE, _CODE, stop_event=_StopAfterWaits(2))
@@ -202,10 +213,15 @@ def test_watch_does_not_share_mutable_sample_data_with_its_comparison_state(
 def test_watch_propagates_unconfirmed_close_without_a_retry(
     authorized: tuple[ArmMEClient, Mock], fail_read: bool
 ) -> None:
+    """Stop watching after an unconfirmed Close instead of retrying."""
     client, request = authorized
     rejected_close = _response({"Succeeded": False, "Message": _CODE})
     request.side_effect = (
-        [_response({"Succeeded": True}), _response({"Succeeded": False}), rejected_close]
+        [
+            _response({"Succeeded": True}),
+            _response({"Succeeded": False}),
+            rejected_close,
+        ]
         if fail_read
         else [*_sample()[:-1], rejected_close]
     )
@@ -223,6 +239,7 @@ def test_watch_propagates_unconfirmed_close_without_a_retry(
 def test_watch_does_not_repeat_an_unconfirmed_open(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Never repeat an Open whose outcome is unknown."""
     client, request = authorized
     request.side_effect = [_response({"Succeeded": False})]
 
@@ -232,7 +249,10 @@ def test_watch_does_not_repeat_an_unconfirmed_open(
     assert _calls(request) == [("POST", _OPEN)]
 
 
-def test_watch_surfaces_auth_error_without_a_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_watch_surfaces_auth_error_without_a_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surface authentication failure without opening a panel session."""
     with requests.Session() as session:
         request = Mock(side_effect=AssertionError("Unexpected HTTP request"))
         monkeypatch.setattr(session, "request", request)
@@ -245,6 +265,7 @@ def test_watch_surfaces_auth_error_without_a_connection(monkeypatch: pytest.Monk
 
 
 def test_watch_respects_early_stop(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """Honor a stop request before the first poll."""
     client, request = authorized
     stop = Event()
     stop.set()
@@ -260,10 +281,15 @@ def test_watch_respects_early_stop(authorized: tuple[ArmMEClient, Mock]) -> None
 def test_watch_validates_delays_before_opening(
     authorized: tuple[ArmMEClient, Mock], interval: float, max_backoff: float
 ) -> None:
+    """Reject invalid watch intervals before contacting a panel."""
     client, request = authorized
 
     with pytest.raises(ValueError, match="interval"):
-        next(client.watch_panel(_DEVICE, _CODE, interval=interval, max_backoff=max_backoff))
+        next(
+            client.watch_panel(
+                _DEVICE, _CODE, interval=interval, max_backoff=max_backoff
+            )
+        )
 
     request.assert_not_called()
 
@@ -271,6 +297,7 @@ def test_watch_validates_delays_before_opening(
 def test_snapshot_rejects_invalid_partition_before_opening(
     authorized: tuple[ArmMEClient, Mock],
 ) -> None:
+    """Validate the requested partition before starting a snapshot."""
     client, request = authorized
 
     with pytest.raises(ValueError, match="partition"):

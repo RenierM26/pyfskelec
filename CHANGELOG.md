@@ -4,6 +4,16 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Ship inline type information with a `py.typed` marker. CI now checks the
+  SDK, scripts and tests with strict mypy and the integration's Ruff
+  conventions while retaining Python 3.13 support.
+- Validate all optional label maps independently. Malformed fields are listed
+  in `DeviceConfigNames.invalid_fields`; missing labels still support numeric
+  fallback. Pass `serial_no=` to `names_for` to discard conflicting labels.
+- A state-based refusal before an arm/disarm write now raises
+  `PartitionStateRejectedError`, a `CommandRejectedError` with the observed
+  partition in `.status`. No command or status is added to the error message.
+
 ## [0.3.5](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.5) — 2026-12-25
 
 - Report async transport failures during token renewal or capability lookup

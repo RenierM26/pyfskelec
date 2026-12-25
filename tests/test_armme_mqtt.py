@@ -35,6 +35,7 @@ _STATUS = "Dev/ArmMe/v1/Out/123/Status"
     ],
 )
 def test_partition_flags(mask: int, name: str) -> None:
+    """Decode the selected partition bit without changing another partition."""
     feed = ArmMEFeed(42, "123", panel=True)
     data = {"PST": [{"IND": 4, "STA": mask}, {"IND": 1, "STA": 0}]}
     state = feed.decode(_PANEL, json.dumps(data).encode())
@@ -47,6 +48,7 @@ def test_partition_flags(mask: int, name: str) -> None:
 
 @pytest.mark.parametrize(("word", "index"), [(8, 2), (16, 3), (32, 4)])
 def test_partial_arm_indices(word: int, index: int) -> None:
+    """Map a partial-arm bit to its one-based profile number."""
     feed = ArmMEFeed(42, "123", panel=True)
     state = feed.decode(_PANEL, json.dumps({"PST": [{"IND": 1, "STA": word}]}).encode())
     assert state is not None
@@ -67,6 +69,7 @@ def test_partial_arm_indices(word: int, index: int) -> None:
     ],
 )
 def test_zone_flags(word: int, name: str) -> None:
+    """Preserve the zone word and derive only the flags it reports."""
     feed = ArmMEFeed(42, "123", panel=True)
     state = feed.decode(_PANEL, json.dumps({"ZST": [{"IND": 9, "STA": word}]}).encode())
     assert state is not None
@@ -97,6 +100,7 @@ def test_zone_flags(word: int, name: str) -> None:
     ],
 )
 def test_malformed_delta_is_atomic_and_does_not_stop_reception(invalid: bytes) -> None:
+    """Discard a malformed delta without corrupting the next valid update."""
     feed = ArmMEFeed(42, "123", panel=True)
     assert feed.decode(_PANEL, b'{"ZST":[{"IND":1,"STA":3}]}') is not None
     assert feed.decode(_PANEL, invalid) is None
@@ -106,6 +110,7 @@ def test_malformed_delta_is_atomic_and_does_not_stop_reception(invalid: bytes) -
 
 
 def test_communicator_preserves_unreported_values_and_rejects_mistyped_flags() -> None:
+    """Merge sparse communicator data without coercing invalid flags."""
     feed = ArmMEFeed(42, "123", panel=False)
     data = b'{"VBA":10,"VUS":5,"GSS":-3,"GCM":"4G","GNW":"test","PAN":"ready","WIC":true,"WIS":false,"ALI":1,"I7H":false,"O2A":true,"Z2A":true}'
     assert feed.decode(_STATUS, data)
@@ -120,12 +125,17 @@ def test_communicator_preserves_unreported_values_and_rejects_mistyped_flags() -
     assert com.outputs == {2: False}
     assert com.zones == {2: True}
     assert com.voltage is None and com.voltage_battery == 10 and com.voltage_usb == 5
-    assert (com.gsm_signal_strength, com.gsm_carrier_mode, com.gsm_carrier) == (-3, "4G", "test")
+    assert (com.gsm_signal_strength, com.gsm_carrier_mode, com.gsm_carrier) == (
+        -3,
+        "4G",
+        "test",
+    )
     assert com.wifi_connected and not com.wifi_server
     assert com.active_link == 1 and com.panel_serial_state == "ready"
 
 
 def test_connection_without_state_is_not_a_snapshot() -> None:
+    """Wait for actual state rather than treating connection as a snapshot."""
     feed = ArmMEFeed(42, "123", panel=True)
     assert feed.decode(_PANEL, b'{"CON":{"STA":true}}') is None
     assert feed.decode(_PANEL, b'{"CON":{"STA":true,"ERR":2}}') is None
