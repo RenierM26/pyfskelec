@@ -9,6 +9,8 @@ import math
 import re
 from typing import Any
 
+from ._wifi import WifiDiagnostics
+
 _NUMBERED_STAY_FLAG = re.compile(r"StayArmed([1-9][0-9]*)")
 _REALTIME_PROPERTY_KEYS = frozenset(
     {
@@ -950,6 +952,8 @@ class PanelSnapshot(_PartitionView):
     partitions: tuple[PartitionStatus, ...]
     zones: tuple[ZoneStatus, ...]
     communicator: ComStatus
+    wifi: WifiDiagnostics | None = None
+    sigfox_enabled: bool | None = None
 
 
 @dataclass(frozen=True)

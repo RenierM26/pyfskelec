@@ -304,3 +304,75 @@ def test_snapshot_rejects_invalid_partition_before_opening(
         client.read_snapshot(_DEVICE, _CODE, partition=0)
 
     request.assert_not_called()
+
+
+def test_wifi_snapshot(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """Select the configured network and keep both SSIDs and the PIN private."""
+    client, request = authorized
+    base = _sample()
+    request.side_effect = [
+        *base[:-1],
+        _response([{"Setting": 4, "IsAvailable": True, "Status": True}]),
+        _response({"Succeeded": True}),
+        _response({"Succeeded": True}),
+        _response({"SSID": "fixture-ssid"}),
+        _response(
+            [{"SSID": "other", "Strength": 4}, {"SSID": "fixture-ssid", "Strength": 1}]
+        ),
+        base[-1],
+    ]
+    snapshot = client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+    assert snapshot.wifi and snapshot.wifi.signal_bars == 1
+    assert snapshot.wifi.active_path == "wifi"
+    assert "fixture-ssid" not in repr(snapshot)
+    sid = _calls(request)[1][1].rsplit("/", 1)[-1]
+    assert _calls(request)[4:] == [
+        ("POST", "/api/AlarmSystem/ComSettingsStatus"),
+        *[
+            ("POST", "/api/AlarmSystem/Wifi/" + name)
+            for name in ("ConnectionStatus", "LinkStatus", "GetSettings", "Scan")
+        ],
+        ("POST", _CLOSE),
+    ]
+    for pos, call in enumerate(request.call_args_list[4:-1]):
+        assert call.kwargs["allow_redirects"] is False
+        assert call.kwargs["json"] == {
+            "DeviceId": 2 if not pos else "2",
+            "DeviceTypeId": 1,
+            "MobileClientId": "fixture",
+            "Rep": 0,
+            "SessionId": sid,
+        }
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        requests.Timeout("private"),
+        _response({"Succeeded": False}),
+        _response([{"Setting": 4, "Status": False, "IsAvailable": True}]),
+    ],
+)
+def test_optional_wifi_failure(
+    authorized: tuple[ArmMEClient, Mock], reply: object
+) -> None:
+    """Do not lose the alarm state or start a scan when capability is unverified."""
+    client, request = authorized
+    base = _sample()
+    request.side_effect = [*base[:-1], reply, base[-1]]
+    data = client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+    assert data.partitions and data.zones
+    assert data.wifi is None or data.wifi.enabled is False
+    assert _calls(request)[-1] == ("POST", _CLOSE) and request.call_count == 6
+
+
+def test_wifi_auth_refusal(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """No refresh or retry on a Wi-Fi POST, but Close remains mandatory."""
+    client, request = authorized
+    base = _sample()
+    rejection = _response({})
+    rejection.status_code = 401
+    request.side_effect = [*base[:-1], rejection, base[-1]]
+    with pytest.raises(ArmMEAuthError):
+        client.read_snapshot(_DEVICE, _CODE, wifi="status")
+    assert _calls(request)[-1] == ("POST", _CLOSE) and request.call_count == 6

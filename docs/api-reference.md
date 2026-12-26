@@ -97,7 +97,7 @@ the ArmME MQTT status word always reports the AC bit.
 `PanelStateUpdate.available` describes the poll, not the presence of a
 specific partition.
 
-- `read_snapshot(device, panel_code, *, partition=1)` returns a `PanelSnapshot`:
+- `read_snapshot(device, panel_code, *, partition=1, wifi="off")` returns a `PanelSnapshot`:
   `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
   ordered tuple of `zones` for that partition, and `communicator` status. The
   reads share one session and run sequentially, not atomically. A result is
@@ -148,7 +148,7 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_snapshot(device, panel_code, *, partition=1)` with a string
+- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off")` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads all partitions and the selected partition's zones, optionally reads
   communicator status, then confirms the close. The returned
@@ -178,6 +178,33 @@ each request, not the whole poll. There is no background task or timer.
   during an active session. Do not retry Close. Only replace the client
   after confirming the session has ended; persist any outstanding guard
   across automatic reloads. The SDK tracks it only on the current client.
+
+## Optional Wi-Fi diagnostics
+
+Both HTTPS clients accept `read_snapshot(device, panel_code, wifi="status")`.
+The default, `"off"`, adds no requests. `"status"` checks communicator
+setting 4 and, only when Wi-Fi is available and enabled, router association
+and the Wi-Fi link to the service. These read-only POSTs use the current
+session without a panel code, redirects, retries or a separate Open.
+They do not read network names or scan for networks.
+
+`snapshot.wifi` is a `WifiDiagnostics` value or `None` if unsupported by the
+reply. It holds `available`, `enabled`, `router_connected`, `server_connected`
+and `signal_bars`. A confirmed server link indicates `active_path == "wifi"`,
+not that other radios are idle. A failed check is ambiguous: the unconfirmed
+value is `None`, not a disconnect or cellular fallback. SIM signal levels,
+the numeric Network property and `snapshot.sigfox_enabled` do not tell you
+which SIM or other radio is in use. The optional Sigfox flag comes from Open.
+
+Use `wifi="signal"` sparingly: after association this also reads the
+configured network and requests a scan. The first matching positive level
+is capped at four bars, not converted to dBm or percent. Missing matches
+give `None`. Neither network names nor scan lists are part of the snapshot.
+The caller schedules these reads **per snapshot**; `communicator_interval`
+only caches ComStatus. For example, request status every five minutes and
+signal every fifteen, on just one partition. Leave Wi-Fi off for recovery.
+Missing optional telemetry does not invalidate alarm data. Authentication
+and session cleanup failures still propagate.
 
 ## Verified HTTPS controls
 

@@ -6,12 +6,13 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from time import monotonic
 from typing import Any
 
+from . import _wifi
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -122,6 +123,8 @@ class MonitoringSnapshot(_PartitionView):
     signal_sim2: float | None
     communicator: ComStatus | None
     communicator_cached: bool = field(compare=False)
+    wifi: _wifi.WifiDiagnostics | None = None
+    sigfox_enabled: bool | None = None
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -530,10 +533,61 @@ class AsyncArmMEClient:
                         return state
                 raise CommandUnconfirmedError("Requested state not confirmed")
 
+    async def _wifi_diagnostics(
+        self, device: DeviceSummary, sid: str, mode: _wifi.WifiMode
+    ) -> _wifi.WifiDiagnostics | None:
+        # Bound the whole optional sequence, not each read independently.
+        deadline = asyncio.get_running_loop().time() + 8
+
+        async def request(path: str) -> object:
+            payload = _wifi.payload(
+                path, device.device_id, device.device_type_id, DEFAULT_CLIENT_ID, sid
+            )
+            try:
+                async with asyncio.timeout_at(deadline):
+                    status, data = await self._send("POST", path, payload=payload)
+            except TimeoutError:
+                # Do not replace cancellation in _settle with an expired deadline.
+                return None
+            if status == 401:
+                raise ArmMEAuthError("ArmME authentication rejected")
+            return data if status == 200 else None
+
+        async def post(path: str) -> object:
+            if asyncio.get_running_loop().time() >= deadline:
+                return None
+            try:
+                # Settle a dispatched POST before Close, even on cancellation.
+                return await _settle(asyncio.create_task(request(path)))
+            except ArmMERequestError:
+                return None
+
+        result = _wifi.settings(await post(_wifi.SETTINGS))
+        if not result or not result.enabled:
+            return result
+        if not _wifi.confirmed(await post(_wifi.ROUTER)):
+            return result
+        result = replace(result, router_connected=True)
+        if _wifi.confirmed(await post(_wifi.SERVER)):
+            result = replace(result, server_connected=True)
+        if mode == "signal" and (
+            name := _wifi.configured_network(await post(_wifi.NETWORK))
+        ):
+            result = replace(
+                result, signal_bars=_wifi.signal_bars(await post(_wifi.SCAN), name)
+            )
+        return result
+
     async def read_snapshot(
-        self, device: DeviceSummary, panel_code: str, *, partition: int = 1
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        partition: int = 1,
+        wifi: _wifi.WifiMode = "off",
     ) -> MonitoringSnapshot:
-        """Poll once; return only after confirmed cleanup, with optional telemetry."""
+        """Poll once; opt into Wi-Fi status or status plus a network scan."""
+        _wifi.validate_mode(wifi)
         if any(
             type(n) is not int or n < 1
             for n in (device.device_id, device.device_type_id, partition)
@@ -570,6 +624,11 @@ class AsyncArmMEClient:
                 if isinstance(zones, ApiFailure):
                     raise ArmMERequestError("Zone status unavailable")
                 com, cached = await self._communicator(device, sid)
+                diagnostics = (
+                    await self._wifi_diagnostics(device, sid, wifi)
+                    if wifi != "off"
+                    else None
+                )
             if com is not None and not cached and self._interval:
                 self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
             return MonitoringSnapshot(
@@ -581,4 +640,8 @@ class AsyncArmMEClient:
                 info.ss2,
                 com,
                 cached,
+                wifi=diagnostics,
+                sigfox_enabled=info.sigfox_enabled
+                if isinstance(info.sigfox_enabled, bool)
+                else None,
             )
