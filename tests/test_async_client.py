@@ -90,6 +90,7 @@ class _Cloud:
             "ComSettingsStatus",
             "ConnectionStatus",
             "LinkStatus",
+            "GetConnectionInfo",
             "GetSettings",
             "Scan",
         ):
@@ -983,3 +984,174 @@ async def test_wifi_timeout_preserves_alarm(monkeypatch: pytest.MonkeyPatch) -> 
         assert data.partitions and data.wifi and data.wifi.router_connected
         assert data.wifi.active_path is None and data.wifi.server_connected is None
         assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:3], "Close"]
+
+
+_LAN = {
+    "LocalIP": "192.0.2.42",
+    "GatewayIP": "192.0.2.1",
+    "Netmask": "255.255.255.0",
+}
+
+
+@_run
+async def test_network_snapshot_is_private_and_scan_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read connection info once, excluding addresses from repr and later polls."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, "DeviceId": "42", "SSID": "fixture-network", "Password": _PASSWORD}
+        ]
+        snap = await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            "Close",
+        ]
+        assert cloud.paths[-2] == "/api/AlarmSystem/Wifi/GetConnectionInfo"
+        assert cloud.posts[-2] == {
+            "DeviceId": "42",
+            "DeviceTypeId": 7,
+            "MobileClientId": DEFAULT_CLIENT_ID,
+            "Rep": 0,
+            "SessionId": cloud.paths[2].split("/")[-1],
+        }
+        assert snap.wifi and snap.wifi.signal_bars is None
+        assert (snap.wifi.local_ip, snap.wifi.gateway_ip, snap.wifi.netmask) == (
+            "192.0.2.42",
+            "192.0.2.1",
+            "255.255.255.0",
+        )
+        for private in (*_LAN.values(), "fixture-network", _PASSWORD):
+            assert private not in repr(snap)
+            assert private not in repr(snap.wifi)
+        _wifi_replies(cloud)
+        next_poll = await client.read_snapshot(_DEVICE, _CODE, wifi="status")
+        assert next_poll.wifi and next_poll.wifi.local_ip is None
+        assert next_poll.wifi.gateway_ip is next_poll.wifi.netmask is None
+        assert cloud.calls.count("GetConnectionInfo") == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        [],
+        {"Succeeded": False},
+        {"Succeeded": 1},
+        {"CustomErrorCode": 8},
+        {"ModelErrors": ["fixture"]},
+        {"DeviceId": 43},
+        {"DeviceId": 42.0},
+        {"DeviceId": None},
+        {"DeviceId": True},
+        web.Response(status=503),
+        web.Response(status=200, text="invalid response"),
+    ],
+)
+@_run
+async def test_unusable_network_info_keeps_signal_and_link(
+    monkeypatch: pytest.MonkeyPatch,
+    bad: object,
+) -> None:
+    """Keep confirmed facts, but never consume refused or misrouted addresses."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, **bad} if isinstance(bad, dict) else bad
+        ]
+        result = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert result.partitions and result.wifi and result.wifi.active_path == "wifi"
+        assert result.wifi.signal_bars == 2
+        assert (
+            result.wifi.local_ip
+            is result.wifi.gateway_ip
+            is result.wifi.netmask
+            is None
+        )
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            *_WIFI[3:],
+            "Close",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "mask"),
+    [
+        (True, 24),
+        (3221226026, "24"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("192.0.2.42/24", "255.0.255.0"),
+        ("192.0.2.999", "0.0.0.255"),
+        ("https://example.invalid", "fixture"),
+        ("127.0.0.1", "255.255.255.256"),
+        ("224.0.0.1", None),
+        ("255.255.255.255", False),
+    ],
+)
+@_run
+async def test_network_validates_fields_independently(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: object,
+    mask: object,
+) -> None:
+    """Do not coerce invalid addresses or invert a host mask into a subnet mask."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, "LocalIP": raw, "Netmask": mask, "DeviceId": 42, "Succeeded": True}
+        ]
+        result = await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert result.wifi and result.wifi.gateway_ip == "192.0.2.1"
+        assert result.wifi.local_ip is result.wifi.netmask is None
+
+
+@_run
+async def test_full_without_link_skips_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A router connection alone permits a scan, not the extra IP request."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["LinkStatus"] = [{"Succeeded": False}]
+        snap = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert snap.wifi and snap.wifi.signal_bars == 2
+        assert snap.wifi.active_path is None and snap.wifi.local_ip is None
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
+
+
+@_run
+async def test_network_auth_and_session_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An address failure cannot trigger a POST replay or defeat the session guard."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [web.Response(status=401)]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            "Close",
+        ]
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [_LAN]
+        cloud.replies["Close"] = [web.Response(status=500)]
+        with pytest.raises(PanelSessionError) as error:
+            await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert client.panel_session_pending(_DEVICE.device_id)
+        assert not any(x in str(error.value) for x in _LAN.values())
+        assert (
+            cloud.calls.count("Open")
+            == cloud.calls.count("GetConnectionInfo")
+            == cloud.calls.count("Close")
+            == 2
+        )

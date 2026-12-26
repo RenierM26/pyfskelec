@@ -576,7 +576,7 @@ class CompanyInfo:
 
 @dataclass(frozen=True)
 class PingResult:
-    """Result for a device ping request."""
+    """Result for a device ping. The app uses sim as a ping time, not a slot."""
 
     host: int
     sim: int
@@ -954,6 +954,8 @@ class PanelSnapshot(_PartitionView):
     communicator: ComStatus
     wifi: WifiDiagnostics | None = None
     sigfox_enabled: bool | None = None
+    signal_sim1: float | None = None
+    signal_sim2: float | None = None
 
 
 @dataclass(frozen=True)

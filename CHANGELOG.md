@@ -6,9 +6,16 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 - Add opt-in [Wi-Fi diagnostics](docs/api-reference.md#optional-wi-fi-diagnostics)
   to synchronous and async HTTPS snapshots. Read router and server connectivity
-  separately; only the signal mode requests a scan for the configured network's
-  bar level. Expose the optional Sigfox enabled flag reported during Open.
-  Defaults add no requests and do not change command or recovery behavior.
+  separately. Use `wifi="network"` for the local IPv4 address, gateway and
+  netmask without a scan, `"signal"` for signal bars, or `"full"` for both.
+  Addresses are omitted from object representations. Defaults add no requests
+  and do not change command or recovery behavior.
+- Expose the optional Sigfox enabled flag from Open and include both SIM
+  signals in synchronous snapshots, matching async. Signal changes can
+  produce watcher updates; they do not identify the SIM in use.
+- Report modem firmware separately on ArmME MQTT. Indicate an active Wi-Fi
+  path only for consistent same-message radio data, not a cached link number
+  combined with a new carrier update. No new MQTT subscriptions.
 
 ## [0.3.6](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.6) — 2026-12-25
 

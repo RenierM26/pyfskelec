@@ -1160,7 +1160,13 @@ class ArmMEClient:
         result = replace(result, router_connected=True)
         if _wifi.confirmed(post(_wifi.SERVER)):
             result = replace(result, server_connected=True)
-        if mode == "signal" and (name := _wifi.configured_network(post(_wifi.NETWORK))):
+            if mode in ("network", "full"):
+                result = _wifi.with_connection_info(
+                    result, post(_wifi.INFO), device.device_id
+                )
+        if mode in ("signal", "full") and (
+            name := _wifi.configured_network(post(_wifi.NETWORK))
+        ):
             result = replace(
                 result, signal_bars=_wifi.signal_bars(post(_wifi.SCAN), name)
             )
@@ -1174,7 +1180,7 @@ class ArmMEClient:
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
     ) -> PanelSnapshot:
-        """Read the panel, optionally including Wi-Fi status or status plus a scan."""
+        """Poll once. Only network/full reads IPs; only signal/full scans."""
         _wifi.validate_mode(wifi)
         if type(partition) is not int or partition < 1:
             raise ValueError("partition must be a positive integer")
@@ -1188,6 +1194,8 @@ class ArmMEClient:
                     wifi=self._wifi_diagnostics(device, sid, wifi)
                     if wifi != "off"
                     else None,
+                    signal_sim1=info.ss1,
+                    signal_sim2=info.ss2,
                     sigfox_enabled=info.sigfox_enabled
                     if isinstance(info.sigfox_enabled, bool)
                     else None,

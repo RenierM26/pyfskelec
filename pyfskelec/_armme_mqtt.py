@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 import json
-from typing import Any
+from typing import Any, Literal
 
 from .exceptions import ArmMERequestError
 from .models import PartitionStatus, ZoneStatus
@@ -49,6 +49,8 @@ class MqttCommunicatorStatus:
     inputs: dict[int, bool] = field(default_factory=dict)
     outputs: dict[int, bool] = field(default_factory=dict)
     zones: dict[int, bool] = field(default_factory=dict)
+    gsm_firmware_version: str | None = None
+    active_path: Literal["wifi"] | None = None
 
 
 @dataclass(frozen=True)
@@ -178,8 +180,20 @@ def _channels(
 def _status(
     old: MqttCommunicatorStatus, data: dict[str, Any]
 ) -> MqttCommunicatorStatus:
+    # Raw fields retain the last observation, including across partial updates.
+    # Never use a cached ALI with a new carrier or Wi-Fi status to infer a path.
+    path = old.active_path
+    if any(key in data for key in ("ALI", "WIC", "WIS", "GSS", "GCM", "GNW")):
+        path = (
+            "wifi"
+            if data.get("ALI") == 1
+            and data.get("WIC") is True
+            and data.get("WIS") is True
+            else None
+        )
     return replace(
         old,
+        active_path=path,
         voltage=_value(data, "VIN", int, old.voltage),
         voltage_usb=_value(data, "VUS", int, old.voltage_usb),
         voltage_battery=_value(data, "VBA", int, old.voltage_battery),
@@ -239,9 +253,16 @@ class ArmMEFeed:
             else:
                 # Do not retain SIM, IMEI, MAC or other identifiers from Info.
                 firmware = _value(data, "FWV", str, old.communicator.firmware_version)
+                modem = data.get("GFW")
                 new = replace(
                     old,
-                    communicator=replace(old.communicator, firmware_version=firmware),
+                    communicator=replace(
+                        old.communicator,
+                        firmware_version=firmware,
+                        gsm_firmware_version=modem
+                        if isinstance(modem, str) and modem.strip()
+                        else old.communicator.gsm_firmware_version,
+                    ),
                 )
         except (ValueError, RecursionError):
             return None

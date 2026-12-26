@@ -2,28 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from ipaddress import IPv4Address, IPv4Network
 from typing import Literal
 
-type WifiMode = Literal["off", "status", "signal"]
+type WifiMode = Literal["off", "status", "signal", "network", "full"]
 
 SETTINGS = "/api/AlarmSystem/ComSettingsStatus"
 _WIFI = "/api/AlarmSystem/Wifi/"
 ROUTER = _WIFI + "ConnectionStatus"
 SERVER = _WIFI + "LinkStatus"
+INFO = _WIFI + "GetConnectionInfo"
 NETWORK = _WIFI + "GetSettings"
 SCAN = _WIFI + "Scan"
 
 
 @dataclass(frozen=True)
 class WifiDiagnostics:
-    """Optional telemetry; no identifiers, addresses, network names or raw replies."""
+    """Optional telemetry. Opt-in LAN details are excluded from representations."""
 
     available: bool
     enabled: bool | None
     router_connected: bool | None = None
     server_connected: bool | None = None
     signal_bars: int | None = None
+    local_ip: str | None = field(default=None, repr=False)
+    gateway_ip: str | None = field(default=None, repr=False)
+    netmask: str | None = field(default=None, repr=False)
 
     @property
     def active_path(self) -> Literal["wifi"] | None:
@@ -33,8 +38,8 @@ class WifiDiagnostics:
 
 def validate_mode(mode: WifiMode) -> None:
     """Reject mistakes before any panel request, especially accidental scans."""
-    if mode not in ("off", "status", "signal"):
-        raise ValueError("wifi must be off, status or signal")
+    if mode not in ("off", "status", "signal", "network", "full"):
+        raise ValueError("wifi must be off, status, signal, network or full")
 
 
 def payload(
@@ -82,6 +87,46 @@ def _valid(data: object) -> bool:
 def confirmed(data: object) -> bool:
     """A refused or failed query is not evidence of a disconnected radio."""
     return isinstance(data, dict) and _valid(data) and data.get("Succeeded") is True
+
+
+def _address(raw: object, *, mask: bool = False) -> str | None:
+    """Only accept literal IPv4 strings, never hosts, URLs, or numeric coercions."""
+    if not isinstance(raw, str) or len(raw) > 15:
+        return None
+    try:
+        address = IPv4Address(raw)
+        if address.is_unspecified:
+            return None
+        if mask:
+            # IPv4Network also accepts host masks. Require a real subnet mask.
+            network = IPv4Network(("0.0.0.0", raw))
+            return raw if network.netmask == address else None
+    except ValueError:
+        return None
+    if address.is_multicast or address.is_loopback or raw == "255.255.255.255":
+        return None
+    return str(address)
+
+
+def with_connection_info(
+    result: WifiDiagnostics, data: object, device_id: int
+) -> WifiDiagnostics:
+    """Only retain validated addresses from this device, never the raw reply."""
+    if (
+        not isinstance(data, dict)
+        or not _valid(data)
+        or data.get("Succeeded", True) is not True
+    ):
+        return result
+    reported = data.get("DeviceId", device_id)
+    if type(reported) not in (int, str) or str(reported) != str(device_id):
+        return result
+    return replace(
+        result,
+        local_ip=_address(data.get("LocalIP")),
+        gateway_ip=_address(data.get("GatewayIP")),
+        netmask=_address(data.get("Netmask"), mask=True),
+    )
 
 
 def configured_network(data: object) -> str | None:

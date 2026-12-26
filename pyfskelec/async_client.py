@@ -570,7 +570,11 @@ class AsyncArmMEClient:
         result = replace(result, router_connected=True)
         if _wifi.confirmed(await post(_wifi.SERVER)):
             result = replace(result, server_connected=True)
-        if mode == "signal" and (
+            if mode in ("network", "full"):
+                result = _wifi.with_connection_info(
+                    result, await post(_wifi.INFO), device.device_id
+                )
+        if mode in ("signal", "full") and (
             name := _wifi.configured_network(await post(_wifi.NETWORK))
         ):
             result = replace(
@@ -586,7 +590,7 @@ class AsyncArmMEClient:
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
     ) -> MonitoringSnapshot:
-        """Poll once; opt into Wi-Fi status or status plus a network scan."""
+        """Poll once. Only network/full reads IPs; only signal/full scans."""
         _wifi.validate_mode(wifi)
         if any(
             type(n) is not int or n < 1

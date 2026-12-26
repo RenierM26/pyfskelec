@@ -376,3 +376,77 @@ def test_wifi_auth_refusal(authorized: tuple[ArmMEClient, Mock]) -> None:
     with pytest.raises(ArmMEAuthError):
         client.read_snapshot(_DEVICE, _CODE, wifi="status")
     assert _calls(request)[-1] == ("POST", _CLOSE) and request.call_count == 6
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_network_modes_and_sim_signals(
+    authorized: tuple[ArmMEClient, Mock], full: bool
+) -> None:
+    """Read LAN addresses in the same session; scanning requires explicit consent."""
+    client, request = authorized
+    base = _sample()
+    addresses = {
+        "LocalIP": "192.0.2.8",
+        "GatewayIP": "192.0.2.1",
+        "Netmask": "255.255.255.128",
+    }
+    scan = (
+        [
+            _response({"SSID": "fixture-network"}),
+            _response([{"SSID": "fixture-network", "Strength": 3}]),
+        ]
+        if full
+        else []
+    )
+    request.side_effect = [
+        _response({"Succeeded": True, "SS1": 0, "SS2": 64.5}),
+        *base[1:-1],
+        _response([{"Setting": 4, "IsAvailable": True, "Status": True}]),
+        _response({"Succeeded": True}),
+        _response({"Succeeded": True}),
+        _response({**addresses, "DeviceId": 2, "CustomErrorCode": -1}),
+        *scan,
+        base[-1],
+    ]
+    snap = client.read_snapshot(_DEVICE, _CODE, wifi="full" if full else "network")
+    assert (snap.signal_sim1, snap.signal_sim2) == (0.0, 64.5)
+    assert snap.wifi and snap.wifi.active_path == "wifi"
+    assert (snap.wifi.local_ip, snap.wifi.gateway_ip, snap.wifi.netmask) == tuple(
+        addresses.values()
+    )
+    assert snap.wifi.signal_bars == (3 if full else None)
+    assert all(
+        val not in repr(snap) for val in (*addresses.values(), "fixture-network")
+    )
+    calls = _calls(request)
+    assert calls[7] == ("POST", "/api/AlarmSystem/Wifi/GetConnectionInfo")
+    assert calls[-1] == ("POST", _CLOSE) and len(calls) == 9 + len(scan)
+    info = request.call_args_list[7].kwargs
+    assert info["allow_redirects"] is False and 0 < info["timeout"] <= 8
+    assert info["json"] == {
+        "DeviceId": "2",
+        "DeviceTypeId": 1,
+        "MobileClientId": "fixture",
+        "Rep": 0,
+        "SessionId": calls[1][1].rsplit("/", 1)[-1],
+    }
+
+
+def test_network_timeout_still_closes(
+    authorized: tuple[ArmMEClient, Mock],
+) -> None:
+    """Missing signals stay unknown and a lost info reply does not erase Wi-Fi."""
+    client, request = authorized
+    base = _sample()
+    request.side_effect = [
+        *base[:-1],
+        _response([{"Setting": 4, "IsAvailable": True, "Status": True}]),
+        _response({"Succeeded": True}),
+        _response({"Succeeded": True}),
+        requests.Timeout("fixture-timeout"),
+        base[-1],
+    ]
+    snap = client.read_snapshot(_DEVICE, _CODE, wifi="network")
+    assert snap.signal_sim1 is snap.signal_sim2 is None
+    assert snap.wifi and snap.wifi.active_path == "wifi" and snap.wifi.local_ip is None
+    assert request.call_count == 9 and _calls(request)[-1] == ("POST", _CLOSE)
