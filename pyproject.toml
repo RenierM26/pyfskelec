@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyfskelec"
-version = "0.3.6"
+version = "0.3.7"
 description = "Unofficial Python client for ArmME and MiFalcon alarm panels, used by the FSK ArmME integration for Home Assistant."
 readme = "README.md"
 requires-python = ">=3.13"
