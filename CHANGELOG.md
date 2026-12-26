@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.7](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.7) — 2026-12-26
+
 - Add `PingResult.ping_time` without changing the legacy `sim` value.
   Failed and missing measurements return `None`; units are unconfirmed.
 - Add `armme_mqtt_serial(device)` for transport eligibility and opt-in
