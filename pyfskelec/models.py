@@ -585,12 +585,25 @@ class PingResult:
     custom_error_code: int
     model_errors: dict[str, Any] | None
 
+    # Keep sim's legacy zero default, but distinguish that from a measured zero.
+    _time_reported: bool = field(default=True, repr=False, kw_only=True)
+
+    @property
+    def ping_time(self) -> int | None:
+        """Return the successful timing in provider units, never a SIM slot."""
+        if not self.succeeded or not self._time_reported or self.sim < 0:
+            return None
+        return self.sim
+
     @staticmethod
     def from_json(data: dict[str, Any]) -> PingResult:
         """Return a PingResult parsed from an API payload."""
+        raw = data.get("Sim")
         return PingResult(
             host=int(data.get("Host", 0)),
             sim=int(data.get("Sim", 0)),
+            _time_reported=type(raw) is int
+            or (isinstance(raw, str) and raw.isascii() and raw.isdecimal()),
             succeeded=_panel_flag(data, "Succeeded", default=False),
             message=data.get("Message"),
             custom_error_code=int(data.get("CustomErrorCode", 0)),

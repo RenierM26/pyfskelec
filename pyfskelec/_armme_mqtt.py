@@ -51,6 +51,7 @@ class MqttCommunicatorStatus:
     zones: dict[int, bool] = field(default_factory=dict)
     gsm_firmware_version: str | None = None
     active_path: Literal["wifi"] | None = None
+    sim_last_four: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -217,10 +218,32 @@ def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _sim_suffix(value: object) -> str | None:
+    """Only project the suffix of a complete, decimal ICCID-shaped value."""
+    if type(value) is int and 10**17 <= value < 10**22:
+        value = str(value)
+    if (
+        isinstance(value, str)
+        and 18 <= len(value) <= 22
+        and value.isascii()
+        and value.isdecimal()
+    ):
+        return value[-4:]
+    return None
+
+
 class ArmMEFeed:
     """Merge one serial's live deltas. Create a fresh cache for each connection."""
 
-    def __init__(self, device_id: int, serial: str, *, panel: bool) -> None:
+    def __init__(
+        self,
+        device_id: int,
+        serial: str,
+        *,
+        panel: bool,
+        include_sim_suffix: bool = False,
+    ) -> None:
+        self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
         self.panel_replies = 0
         self._panel = panel
@@ -251,7 +274,10 @@ class ArmMEFeed:
             elif topic.endswith("/Status"):
                 new = replace(old, communicator=_status(old.communicator, data))
             else:
-                # Do not retain SIM, IMEI, MAC or other identifiers from Info.
+                # No full SIM, IMEI, MAC or other identifiers in the cache.
+                suffix = old.communicator.sim_last_four
+                if self._include_sim_suffix and "ICC" in data:
+                    suffix = _sim_suffix(data["ICC"])
                 firmware = _value(data, "FWV", str, old.communicator.firmware_version)
                 modem = data.get("GFW")
                 new = replace(
@@ -259,6 +285,7 @@ class ArmMEFeed:
                     communicator=replace(
                         old.communicator,
                         firmware_version=firmware,
+                        sim_last_four=suffix,
                         gsm_firmware_version=modem
                         if isinstance(modem, str) and modem.strip()
                         else old.communicator.gsm_firmware_version,

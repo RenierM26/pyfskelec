@@ -4,6 +4,12 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Add `PingResult.ping_time` without changing the legacy `sim` value.
+  Failed and missing measurements return `None`; units are unconfirmed.
+- Add `armme_mqtt_serial(device)` for transport eligibility and opt-in
+  `watch_armme_panel(..., include_sim_suffix=True)` for the last four SIM
+  card digits. Never retain the full ICCID or infer a SIM slot.
+
 - Add opt-in [Wi-Fi diagnostics](docs/api-reference.md#optional-wi-fi-diagnostics)
   to synchronous and async HTTPS snapshots. Read router and server connectivity
   separately. Use `wifi="network"` for the local IPv4 address, gateway and

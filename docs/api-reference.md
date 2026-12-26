@@ -69,6 +69,9 @@ reported boolean `succeeded`; a malformed acknowledgement raises
 | `com_settings_status(device_id, device_type_id, *, session_id, rep=0)` | `list[ComSettingStatus]`; note the argument order |
 | `ping_device(device_id)` | `PingResult` |
 
+Use `result.ping_time` for an explicitly reported nonnegative timing on a
+successful ping (including a real zero). It returns `None` on failure or
+when no measurement was reported. No unit is assumed.
 The app uses the ping response’s `Sim` value (`PingResult.sim`) as a ping
 time, with -1 on its failure path. It is **not** the active SIM slot. The
 legacy parser defaults an absent value to 0; check `succeeded` and do not
@@ -322,10 +325,12 @@ on early exit or set a `threading.Event` passed as `stop_event`.
 
 ### ArmME MQTT
 
-`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None)`
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False)`
 yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
 discovery. The device must be enabled and `device.is_rest is False`. A missing,
 null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
+public helper `armme_mqtt_serial(device)` returns the canonical decimal
+topic serial for eligible devices and `None` otherwise. The
 watcher rejects ineligible devices before connecting and never changes a
 device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-panel).
 
@@ -368,7 +373,12 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
 
 The communicator reports `gsm_carrier` (`GNW`), `gsm_carrier_mode` (`GCM`),
 `gsm_signal_strength` (`GSS`), and `gsm_firmware_version` (`GFW`, separate
-from the communicator’s `FWV`). No SIM identifier is retained. The raw
+from the communicator’s `FWV`). By default `ICC` is discarded. With
+`include_sim_suffix=True`, `sim_last_four` contains **only** the last four
+digits of an 18–22 digit decimal ICCID. An explicitly invalid value clears
+the suffix; an omitted field leaves it unchanged. The suffix is excluded
+from repr, not explicit serialization. It is not unique or an active SIM
+indicator. The raw
 `active_link` (`ALI`) can be older than the latest carrier update.
 `active_path` is `"wifi"` only when the latest radio report contains
 `ALI=1`, `WIC=true` and `WIS=true` together. A partial or contradictory
