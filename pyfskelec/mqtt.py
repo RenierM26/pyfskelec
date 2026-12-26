@@ -42,6 +42,7 @@ __all__ = [
     "MqttCommunicatorStatus",
     "MqttPartitionStatus",
     "MqttZoneStatus",
+    "armme_mqtt_serial",
     "watch_armme_panel",
     "watch_mqtt_panel",
 ]
@@ -304,18 +305,31 @@ def watch_mqtt_panel(
             yield PanelStateUpdate(snapshot)
 
 
+def armme_mqtt_serial(device: DeviceSummary) -> str | None:
+    """Return the canonical topic serial for an eligible discovery result."""
+    if (
+        device.is_rest is not False
+        or device.enabled is not True
+        or type(device.device_id) is not int
+        or device.device_id < 1
+        or not isinstance(device.serial_no, str)
+        or not device.serial_no.isascii()
+        or not device.serial_no.isdecimal()
+    ):
+        return None
+    serial = device.serial_no.lstrip("0")
+    return serial if serial and len(serial) <= 19 else None
+
+
 def _armme_broker(
     device: DeviceSummary, email: str, password: str
 ) -> tuple[str, MqttBroker]:
-    if device.is_rest is not False or device.enabled is not True:
-        raise ValueError("ArmME MQTT requires an enabled device with IsRest=false")
-    if type(device.device_id) is not int or device.device_id < 1:
-        raise ValueError("ArmME MQTT requires a positive device ID")
-    if not device.serial_no.isascii() or not device.serial_no.isdecimal():
-        raise ValueError("ArmME MQTT requires a decimal communicator serial")
-    serial = device.serial_no.lstrip("0")
-    if not serial or len(serial) > 19:
-        raise ValueError("Invalid ArmME MQTT communicator serial")
+    serial = armme_mqtt_serial(device)
+    if serial is None:
+        raise ValueError(
+            "ArmME MQTT requires an enabled device with IsRest=false, a positive "
+            "device ID and a valid decimal communicator serial"
+        )
     if not email or not password or "\0" in email or "\0" in password:
         raise ValueError("ArmME MQTT requires account email and password")
     # Use a fresh five-character suffix, not the phone's session ID:
@@ -388,15 +402,20 @@ def watch_armme_panel(
     timeout: float = 15.0,
     reconnect_delay: float | None = None,
     stop_event: Event | None = None,
+    include_sim_suffix: bool = False,
 ) -> Generator[ArmMEMqttUpdate]:
     """Watch ArmME v1 over verified WSS for an explicitly non-REST device.
 
     Pass a panel code for live partition and zone status, or None to request
     only communicator information. In panel mode the code also renews the
     panel connection every 170 seconds. Never sends alarm or settings commands.
+    Only include_sim_suffix=True retains the last four digits of a reported
+    ICCID. These do not establish the active SIM slot.
     A network loss after startup yields one unavailable update. Opt in to
     reconnect after a delay; failed startup and refusals are never retried.
     """
+    if type(include_sim_suffix) is not bool:
+        raise ValueError("include_sim_suffix must be a boolean")
     serial, broker = _armme_broker(device, email, password)
     if panel_code is not None and not (
         isinstance(panel_code, str) and panel_code.isascii() and panel_code.isdecimal()
@@ -407,7 +426,12 @@ def watch_armme_panel(
 
     stop = stop_event if stop_event is not None else Event()
     while not stop.is_set():
-        feed = ArmMEFeed(device.device_id, serial, panel=panel_code is not None)
+        feed = ArmMEFeed(
+            device.device_id,
+            serial,
+            panel=panel_code is not None,
+            include_sim_suffix=include_sim_suffix,
+        )
         session = _ArmMESession(feed, panel_code)
         subscription = _Subscription(feed.topics, feed.decode, qos=0, session=session)
         with closing(

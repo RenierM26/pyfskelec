@@ -69,6 +69,14 @@ reported boolean `succeeded`; a malformed acknowledgement raises
 | `com_settings_status(device_id, device_type_id, *, session_id, rep=0)` | `list[ComSettingStatus]`; note the argument order |
 | `ping_device(device_id)` | `PingResult` |
 
+Use `result.ping_time` for an explicitly reported nonnegative timing on a
+successful ping (including a real zero). It returns `None` on failure or
+when no measurement was reported. No unit is assumed.
+The app uses the ping response’s `Sim` value (`PingResult.sim`) as a ping
+time, with -1 on its failure path. It is **not** the active SIM slot. The
+legacy parser defaults an absent value to 0; check `succeeded` and do not
+infer a route or assume a unit from this field.
+
 An empty list is a list response, not an `ApiFailure`. Use
 `map_zone_status_to_names(zones, properties.names.zone_names)` with a list of
 zone rows to get `(name, is_active, bypassed)` tuples; missing names fall back
@@ -97,10 +105,13 @@ the ArmME MQTT status word always reports the AC bit.
 `PanelStateUpdate.available` describes the poll, not the presence of a
 specific partition.
 
-- `read_snapshot(device, panel_code, *, partition=1)` returns a `PanelSnapshot`:
+- `read_snapshot(device, panel_code, *, partition=1, wifi="off")` returns a `PanelSnapshot`:
   `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
-  ordered tuple of `zones` for that partition, and `communicator` status. The
-  reads share one session and run sequentially, not atomically. A result is
+  ordered tuple of `zones` for that partition, and `communicator` status.
+  Like the async client, it exposes `signal_sim1` and `signal_sim2` from
+  Open, even when Wi-Fi checks are off. Missing signals are `None`, not zero.
+  Changes in these readings can produce a `watch_panel` update. The reads
+  share one session and run sequentially, not atomically. A result is
   returned only after a confirmed close. A failed read or unconfirmed close
   does not return a partial snapshot.
 - `watch_panel(device, panel_code, *, partition=1, interval=60, max_backoff=300, stop_event=None)`
@@ -148,7 +159,7 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_snapshot(device, panel_code, *, partition=1)` with a string
+- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off")` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads all partitions and the selected partition's zones, optionally reads
   communicator status, then confirms the close. The returned
@@ -178,6 +189,61 @@ each request, not the whole poll. There is no background task or timer.
   during an active session. Do not retry Close. Only replace the client
   after confirming the session has ended; persist any outstanding guard
   across automatic reloads. The SDK tracks it only on the current client.
+
+## Optional Wi-Fi diagnostics
+
+Both HTTPS clients accept `read_snapshot(device, panel_code, wifi="status")`.
+The default, `"off"`, adds no requests. `"status"` checks communicator
+setting 4 and, only when Wi-Fi is available and enabled, router association
+and the Wi-Fi link to the service. These read-only POSTs use the current
+session without a panel code, redirects, retries or a separate Open.
+Status mode does not request IP addresses, network names or scans.
+
+| `wifi` | Connection checks | LAN addresses | Configured network scan |
+| --- | --- | --- | --- |
+| `"off"` (default) | No | No | No |
+| `"status"` | Yes | No | No |
+| `"network"` | Yes | Yes | No |
+| `"signal"` | Yes | No | Yes |
+| `"full"` | Yes | Yes | Yes |
+
+`snapshot.wifi` is a `WifiDiagnostics` value or `None` if unsupported by the
+reply. It holds `available`, `enabled`, `router_connected`, `server_connected`
+and `signal_bars`. A confirmed server link indicates `active_path == "wifi"`,
+not that other radios are idle. A failed check is ambiguous: the unconfirmed
+value is `None`, not a disconnect or cellular fallback. SIM signal levels,
+the numeric Network property and `snapshot.sigfox_enabled` do not tell you
+which SIM or other radio is in use. The optional Sigfox flag comes from Open.
+
+For the communicator’s **local Wi-Fi address**, not the phone’s or the
+public internet address, request `wifi="network"`. Use `await` with the async
+client:
+
+```python
+sample = client.read_snapshot(device, panel_code, wifi="network")
+if sample.wifi is not None:
+    local_ip = sample.wifi.local_ip
+    gateway_ip = sample.wifi.gateway_ip
+    netmask = sample.wifi.netmask
+```
+
+Only `"network"` and `"full"` request `Wifi/GetConnectionInfo`, once after
+a confirmed server link. Each field is a dotted IPv4 string or `None`.
+A failed, refused or mismatched reply does not clear a confirmed link.
+Addresses are excluded from object representations, but **explicit access
+and serialization such as `dataclasses.asdict` can expose them**. Redact
+them before sharing diagnostics. These addresses are not evidence of a
+cellular route and do not imply a local control API.
+
+Use `wifi="signal"` or `wifi="full"` sparingly: after association this also reads the
+configured network and requests a scan. The first matching positive level
+is capped at four bars, not converted to dBm or percent. Missing matches
+give `None`. Neither network names nor scan lists are part of the snapshot.
+The caller schedules these reads **per snapshot**; `communicator_interval`
+only caches ComStatus. For example, request status every five minutes and
+signal every fifteen, on just one partition. Leave Wi-Fi off for recovery.
+Missing optional telemetry does not invalidate alarm data. Authentication
+and session cleanup failures still propagate.
 
 ## Verified HTTPS controls
 
@@ -259,10 +325,12 @@ on early exit or set a `threading.Event` passed as `stop_event`.
 
 ### ArmME MQTT
 
-`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None)`
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False)`
 yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
 discovery. The device must be enabled and `device.is_rest is False`. A missing,
 null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
+public helper `armme_mqtt_serial(device)` returns the canonical decimal
+topic serial for eligible devices and `None` otherwise. The
 watcher rejects ineligible devices before connecting and never changes a
 device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-panel).
 
@@ -302,6 +370,22 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
 | `partitions` | `PST` rows keyed by reported `IND`. Each `MqttPartitionStatus` includes the raw `status` word (`STA`), arm modes, alarm flags, readiness, `arm_failed`, `ac_fail` and `battery_failure`. |
 | `zones` | `ZST` rows keyed by reported `IND`, not positions within an HTTPS partition. Each `MqttZoneStatus` includes `status`, activity, alarm, bypass flags, `battery_low`, tamper and supervision fault. |
 | `communicator` | `MqttCommunicatorStatus`: raw voltage and signal values, carrier, link, Wi-Fi and serial state, firmware version and indexed inputs, outputs and communicator zones. These zones are separate from panel zones. Missing values remain unknown. |
+
+The communicator reports `gsm_carrier` (`GNW`), `gsm_carrier_mode` (`GCM`),
+`gsm_signal_strength` (`GSS`), and `gsm_firmware_version` (`GFW`, separate
+from the communicator’s `FWV`). By default `ICC` is discarded. With
+`include_sim_suffix=True`, `sim_last_four` contains **only** the last four
+digits of an 18–22 digit decimal ICCID. An explicitly invalid value clears
+the suffix; an omitted field leaves it unchanged. The suffix is excluded
+from repr, not explicit serialization. It is not unique or an active SIM
+indicator. The raw
+`active_link` (`ALI`) can be older than the latest carrier update.
+`active_path` is `"wifi"` only when the latest radio report contains
+`ALI=1`, `WIC=true` and `WIS=true` together. A partial or contradictory
+radio report clears that indication to `None`, never to a guessed SIM.
+Unrelated voltage or zone updates do not clear it. This is the last
+observation, not a time-based guarantee. MQTT does not subscribe to Wi-Fi
+settings or request IP addresses.
 
 Each delta replaces only the reported rows or fields. Do not assume the
 indices are contiguous. ArmME interprets the second stay bit as sleep on

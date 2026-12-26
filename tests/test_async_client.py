@@ -72,6 +72,8 @@ class _Cloud:
     async def respond(self, request: web.Request) -> web.Response:
         path = request.path
         name = "Token" if path == "/Token" else path.split("/")[3]
+        if name == "Wifi":
+            name = path.split("/")[4]
         self.calls.append(name)
         self.paths.append(path)
         self.auth.append(request.headers.get("Authorization"))
@@ -82,7 +84,16 @@ class _Cloud:
             self.grants.append(
                 (str(form["grant_type"]), str(form.get("refresh_token", "")))
             )
-        elif name in ("Open", "Close"):
+        elif name in (
+            "Open",
+            "Close",
+            "ComSettingsStatus",
+            "ConnectionStatus",
+            "LinkStatus",
+            "GetConnectionInfo",
+            "GetSettings",
+            "Scan",
+        ):
             assert request.method == "POST"
             self.posts.append(await request.json())
         else:
@@ -780,3 +791,367 @@ async def test_session_guard_after_cancelled_close(
         assert client.panel_session_pending(_DEVICE.device_id) is not success
         assert not client.panel_session_pending(99)
         assert cloud.calls.count("Close") == 1
+
+
+_WIFI = ["ComSettingsStatus", "ConnectionStatus", "LinkStatus", "GetSettings", "Scan"]
+
+
+def _wifi_replies(cloud: _Cloud) -> None:
+    """Model encrypted and open networks without using actual identifiers."""
+    cloud.replies.update(
+        {
+            "ComSettingsStatus": [
+                [{"Setting": 4, "IsAvailable": True, "Status": True}]
+            ],
+            "ConnectionStatus": [{"Succeeded": True, "CustomErrorCode": -1}],
+            "LinkStatus": [{"Succeeded": True, "CustomErrorCode": -1}],
+            "GetSettings": [{"SSID": "fixture-network", "Password": _PASSWORD}],
+            "Scan": [
+                [
+                    {"SSID": "other-network", "Strength": 4},
+                    {"SSID": "fixture-network", "Strength": 2},
+                ]
+            ],
+        }
+    )
+
+
+@_run
+async def test_wifi_wire_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep reads in the same session and never send the code to a Wi-Fi endpoint."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["Open"] = [{"Succeeded": True, "SigFoxEnabled": False}]
+        snapshot = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
+        assert cloud.paths[-6:-1] == [
+            "/api/AlarmSystem/ComSettingsStatus",
+            *[f"/api/AlarmSystem/Wifi/{name}" for name in _WIFI[1:]],
+        ]
+        sid = cloud.paths[2].split("/")[-1]
+        for index, body in enumerate(cloud.posts[1:-1]):
+            assert body == {
+                "DeviceId": 42 if not index else "42",
+                "DeviceTypeId": 7,
+                "MobileClientId": DEFAULT_CLIENT_ID,
+                "Rep": 0,
+                "SessionId": sid,
+            }
+        assert snapshot.sigfox_enabled is False
+        assert snapshot.wifi and snapshot.wifi.signal_bars == 2
+        assert snapshot.wifi.active_path == "wifi"
+        assert all(
+            s not in repr(snapshot)
+            for s in ("fixture-network", "other-network", _PASSWORD)
+        )
+        _wifi_replies(cloud)
+        status = await client.read_snapshot(_DEVICE, _CODE, wifi="status")
+        assert (
+            status.wifi
+            and status.wifi.server_connected
+            and status.wifi.signal_bars is None
+        )
+        assert cloud.calls[-4:] == [*_WIFI[:3], "Close"]
+        off = await client.read_snapshot(_DEVICE, _CODE)
+        assert off.wifi is None and cloud.calls[-5:] == _POLL
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        [],
+        None,
+        {"Succeeded": False},
+        [{"Setting": 2, "IsAvailable": True, "Status": True}],
+        [{"Setting": 4, "Status": True}],
+        [{"Setting": 4, "IsAvailable": True, "Status": True}] * 2,
+        [{"Setting": 4, "IsAvailable": "yes", "Status": True}],
+    ],
+)
+@_run
+async def test_wifi_requires_supported_setting(
+    monkeypatch: pytest.MonkeyPatch, settings: object
+) -> None:
+    """Reject missing or ambiguous capabilities before querying the radio."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ComSettingsStatus"] = [settings]
+        data = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert data.wifi is None and data.partitions and data.zones
+        assert cloud.calls == ["Token", *_POLL[:-1], _WIFI[0], "Close"]
+
+
+@pytest.mark.parametrize(
+    ("op", "reply", "calls", "router", "server", "level"),
+    [
+        ("ConnectionStatus", {"Succeeded": False}, 2, None, None, None),
+        ("ConnectionStatus", {"Succeeded": 1}, 2, None, None, None),
+        (
+            "ConnectionStatus",
+            {"Succeeded": True, "CustomErrorCode": 5},
+            2,
+            None,
+            None,
+            None,
+        ),
+        ("LinkStatus", web.Response(status=503), 5, True, None, 2),
+        ("LinkStatus", {"Succeeded": False}, 5, True, None, 2),
+        ("GetSettings", {"SSID": ""}, 4, True, True, None),
+        (
+            "GetSettings",
+            {"SSID": "fixture-network", "Succeeded": False},
+            4,
+            True,
+            True,
+            None,
+        ),
+        ("Scan", web.Response(text="not JSON"), 5, True, True, None),
+        ("Scan", [{"SSID": "other-network", "Strength": 4}], 5, True, True, None),
+        ("Scan", [{"SSID": "fixture-network", "Strength": True}], 5, True, True, None),
+        ("Scan", [{"SSID": "fixture-network", "Strength": 0}], 5, True, True, None),
+        ("Scan", [{"SSID": "fixture-network", "Strength": 5}], 5, True, True, 4),
+    ],
+)
+@_run
+async def test_wifi_partial(
+    monkeypatch: pytest.MonkeyPatch,
+    op: str,
+    reply: object,
+    calls: int,
+    router: bool | None,
+    server: bool | None,
+    level: int | None,
+) -> None:
+    """Keep verified readings but never infer cellular, a zero level or a stale path."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies[op] = [reply]
+        snap = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert snap.partitions and snap.zones and snap.wifi
+        assert (
+            snap.wifi.router_connected,
+            snap.wifi.server_connected,
+            snap.wifi.signal_bars,
+        ) == (router, server, level)
+        assert snap.wifi.active_path == ("wifi" if server else None)
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:calls], "Close"]
+
+
+@_run
+async def test_wifi_auth_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not retry a 401 or swallow a lost Close behind optional telemetry."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["LinkStatus"] = [web.Response(status=401)]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:3], "Close"]
+        _wifi_replies(cloud)
+        cloud.replies["Close"] = [web.Response(status=500)]
+        with pytest.raises(PanelSessionError):
+            await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert client.panel_session_pending(_DEVICE.device_id)
+        assert cloud.calls.count("Open") == cloud.calls.count("Close") == 2
+
+
+@_run
+async def test_cancel_wifi_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not let Close race a dispatched scan or repeat the scan on cancellation."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.pause_at = "Scan"
+        task = asyncio.create_task(client.read_snapshot(_DEVICE, _CODE, wifi="signal"))
+        await asyncio.wait_for(cloud.started.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert "Close" not in cloud.calls
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+
+
+@_run
+async def test_wifi_timeout_preserves_alarm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retain a positive association when the link query times out."""
+    async with _server(monkeypatch, request_timeout=0.3) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.pause_at = "LinkStatus"
+        try:
+            data = await client.read_snapshot(_DEVICE, _CODE, wifi="status")
+        finally:
+            cloud.resume.set()
+        assert data.partitions and data.wifi and data.wifi.router_connected
+        assert data.wifi.active_path is None and data.wifi.server_connected is None
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:3], "Close"]
+
+
+_LAN = {
+    "LocalIP": "192.0.2.42",
+    "GatewayIP": "192.0.2.1",
+    "Netmask": "255.255.255.0",
+}
+
+
+@_run
+async def test_network_snapshot_is_private_and_scan_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read connection info once, excluding addresses from repr and later polls."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, "DeviceId": "42", "SSID": "fixture-network", "Password": _PASSWORD}
+        ]
+        snap = await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            "Close",
+        ]
+        assert cloud.paths[-2] == "/api/AlarmSystem/Wifi/GetConnectionInfo"
+        assert cloud.posts[-2] == {
+            "DeviceId": "42",
+            "DeviceTypeId": 7,
+            "MobileClientId": DEFAULT_CLIENT_ID,
+            "Rep": 0,
+            "SessionId": cloud.paths[2].split("/")[-1],
+        }
+        assert snap.wifi and snap.wifi.signal_bars is None
+        assert (snap.wifi.local_ip, snap.wifi.gateway_ip, snap.wifi.netmask) == (
+            "192.0.2.42",
+            "192.0.2.1",
+            "255.255.255.0",
+        )
+        for private in (*_LAN.values(), "fixture-network", _PASSWORD):
+            assert private not in repr(snap)
+            assert private not in repr(snap.wifi)
+        _wifi_replies(cloud)
+        next_poll = await client.read_snapshot(_DEVICE, _CODE, wifi="status")
+        assert next_poll.wifi and next_poll.wifi.local_ip is None
+        assert next_poll.wifi.gateway_ip is next_poll.wifi.netmask is None
+        assert cloud.calls.count("GetConnectionInfo") == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        [],
+        {"Succeeded": False},
+        {"Succeeded": 1},
+        {"CustomErrorCode": 8},
+        {"ModelErrors": ["fixture"]},
+        {"DeviceId": 43},
+        {"DeviceId": 42.0},
+        {"DeviceId": None},
+        {"DeviceId": True},
+        web.Response(status=503),
+        web.Response(status=200, text="invalid response"),
+    ],
+)
+@_run
+async def test_unusable_network_info_keeps_signal_and_link(
+    monkeypatch: pytest.MonkeyPatch,
+    bad: object,
+) -> None:
+    """Keep confirmed facts, but never consume refused or misrouted addresses."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, **bad} if isinstance(bad, dict) else bad
+        ]
+        result = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert result.partitions and result.wifi and result.wifi.active_path == "wifi"
+        assert result.wifi.signal_bars == 2
+        assert (
+            result.wifi.local_ip
+            is result.wifi.gateway_ip
+            is result.wifi.netmask
+            is None
+        )
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            *_WIFI[3:],
+            "Close",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "mask"),
+    [
+        (True, 24),
+        (3221226026, "24"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("192.0.2.42/24", "255.0.255.0"),
+        ("192.0.2.999", "0.0.0.255"),
+        ("https://example.invalid", "fixture"),
+        ("127.0.0.1", "255.255.255.256"),
+        ("224.0.0.1", None),
+        ("255.255.255.255", False),
+    ],
+)
+@_run
+async def test_network_validates_fields_independently(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: object,
+    mask: object,
+) -> None:
+    """Do not coerce invalid addresses or invert a host mask into a subnet mask."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [
+            {**_LAN, "LocalIP": raw, "Netmask": mask, "DeviceId": 42, "Succeeded": True}
+        ]
+        result = await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert result.wifi and result.wifi.gateway_ip == "192.0.2.1"
+        assert result.wifi.local_ip is result.wifi.netmask is None
+
+
+@_run
+async def test_full_without_link_skips_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A router connection alone permits a scan, not the extra IP request."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["LinkStatus"] = [{"Succeeded": False}]
+        snap = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert snap.wifi and snap.wifi.signal_bars == 2
+        assert snap.wifi.active_path is None and snap.wifi.local_ip is None
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
+
+
+@_run
+async def test_network_auth_and_session_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An address failure cannot trigger a POST replay or defeat the session guard."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [web.Response(status=401)]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert cloud.calls == [
+            "Token",
+            *_POLL[:-1],
+            *_WIFI[:3],
+            "GetConnectionInfo",
+            "Close",
+        ]
+        _wifi_replies(cloud)
+        cloud.replies["GetConnectionInfo"] = [_LAN]
+        cloud.replies["Close"] = [web.Response(status=500)]
+        with pytest.raises(PanelSessionError) as error:
+            await client.read_snapshot(_DEVICE, _CODE, wifi="network")
+        assert client.panel_session_pending(_DEVICE.device_id)
+        assert not any(x in str(error.value) for x in _LAN.values())
+        assert (
+            cloud.calls.count("Open")
+            == cloud.calls.count("GetConnectionInfo")
+            == cloud.calls.count("Close")
+            == 2
+        )

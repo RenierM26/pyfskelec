@@ -771,3 +771,47 @@ def test_armme_does_not_send_invalid_panel_codes(
             )
         )
     broker_client.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_armme_sim_suffix_opt_in(broker_client: Mock, opt_in: bool) -> None:
+    """Project just the last four digits through a real communicator subscription."""
+    assert panel_mqtt.armme_mqtt_serial(_ARM_DEVICE) == "98765"
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=2),
+            _frame(broker_client, b'{"ICC":8900000000000001234,"FWV":"1"}', "Info"),
+        ],
+    )
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        include_sim_suffix=opt_in,
+    )
+    try:
+        snap = next(watcher).snapshot
+        assert snap is not None
+        assert "1234" not in repr(snap)
+        assert snap.communicator.sim_last_four == ("1234" if opt_in else None)
+    finally:
+        watcher.close()
+    broker_client.publish.assert_called_once_with(
+        f"{_IN}/Info", b'{"REQ":true}', qos=2, retain=False
+    )
+
+
+def test_armme_validates_suffix_consent(broker_client: Mock) -> None:
+    """A truthy string must not enable identifier collection."""
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        include_sim_suffix="false",  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="boolean"):
+        next(watcher)
+    broker_client.connect.assert_not_called()

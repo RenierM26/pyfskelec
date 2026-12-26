@@ -141,3 +141,52 @@ def test_connection_without_state_is_not_a_snapshot() -> None:
     assert feed.decode(_PANEL, b'{"CON":{"STA":true,"ERR":2}}') is None
     with pytest.raises(ArmMERequestError, match="refused"):
         feed.decode(_PANEL, b'{"CON":{"ERR":2}}')
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"WIS": False},
+        {"WIC": False},
+        {"ALI": None},
+        {"ALI": 0},
+        {"ALI": 2},
+        {"ALI": 8},
+        {"GSS": -60},
+        {"GCM": "LTE"},
+        {"GNW": "test-b"},
+        {"WIC": True, "WIS": True},
+    ],
+)
+def test_bearer_needs_one_consistent_radio_report(delta: dict[str, object]) -> None:
+    """A stale ALI, carrier change or unknown link must not identify a bearer."""
+    feed = ArmMEFeed(42, "123", panel=False)
+    first = b'{"WIC":true,"WIS":true,"ALI":1,"GNW":"test-a"}'
+    state = feed.decode(_STATUS, first)
+    assert state and state.communicator.active_path == "wifi"
+    voltage = feed.decode(_STATUS, b'{"VIN":13}')
+    assert voltage and voltage.communicator.active_path == "wifi"
+    new = feed.decode(_STATUS, json.dumps(delta).encode())
+    assert new and new.communicator.active_path is None
+    if delta.get("ALI") is None:
+        assert new.communicator.active_link == 1
+    restored = feed.decode(_STATUS, first)
+    assert restored and restored.communicator.active_path == "wifi"
+
+
+def test_gsm_firmware_without_personal_identifiers() -> None:
+    """Read modem and communicator firmware separately without collecting SIM IDs."""
+    feed = ArmMEFeed(42, "123", panel=False)
+    topic = "Dev/ArmMe/v1/Out/123/Info"
+    assert feed.decode(_STATUS, b'{"ALI":true,"WIC":true,"WIS":true}') is None
+    state = feed.decode(
+        topic, b'{"FWV":"1.2","GFW":"3.4","ICC":"private-card","IME":"private-modem"}'
+    )
+    assert state and state.communicator.firmware_version == "1.2"
+    assert state.communicator.gsm_firmware_version == "3.4"
+    assert state.communicator.active_path is None
+    assert "private" not in repr(state)
+    assert feed.decode(topic, b'{"ICC":"another-card"}') is None
+    updated = feed.decode(topic, b'{"FWV":"1.3","GFW":false}')
+    assert updated and updated.communicator.gsm_firmware_version == "3.4"
+    assert updated.communicator.firmware_version == "1.3"

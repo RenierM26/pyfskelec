@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ._controls import bypass_blocked_reason, control_blocked_reason, valid_panel_code
+from ._wifi import WifiDiagnostics, WifiMode
 from .client import ArmMEClient, new_session_id
 from .exceptions import (
     ArmMEAuthError,
@@ -74,6 +75,8 @@ __all__ = [
     "PartitionStatus",
     "PingResult",
     "TokenBundle",
+    "WifiDiagnostics",
+    "WifiMode",
     "ZoneStatus",
     "bypass_blocked_reason",
     "control_blocked_reason",

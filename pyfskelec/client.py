@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ import uuid
 
 import requests
 
+from . import _wifi
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -1122,17 +1124,82 @@ class ArmMEClient:
                     "Could not confirm closing connection for device %s", device_id
                 )
 
+    def _wifi_diagnostics(
+        self, device: DeviceSummary, sid: str, mode: _wifi.WifiMode
+    ) -> _wifi.WifiDiagnostics | None:
+        deadline = time.monotonic() + 8
+
+        def post(path: str) -> object:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            payload = _wifi.payload(
+                path, device.device_id, device.device_type_id, self.client_id, sid
+            )
+            try:
+                response = self.s.request(
+                    "POST",
+                    self._url(path),
+                    json=payload,
+                    timeout=min(remaining, self.timeout),
+                    allow_redirects=False,
+                )
+                if response.status_code == 401:
+                    raise ArmMEAuthError("ArmME authentication rejected")
+                if response.status_code != 200:
+                    return None
+                return response.json()
+            except (requests.RequestException, ValueError, RecursionError):
+                return None
+
+        result = _wifi.settings(post(_wifi.SETTINGS))
+        if not result or not result.enabled:
+            return result
+        if not _wifi.confirmed(post(_wifi.ROUTER)):
+            return result
+        result = replace(result, router_connected=True)
+        if _wifi.confirmed(post(_wifi.SERVER)):
+            result = replace(result, server_connected=True)
+            if mode in ("network", "full"):
+                result = _wifi.with_connection_info(
+                    result, post(_wifi.INFO), device.device_id
+                )
+        if mode in ("signal", "full") and (
+            name := _wifi.configured_network(post(_wifi.NETWORK))
+        ):
+            result = replace(
+                result, signal_bars=_wifi.signal_bars(post(_wifi.SCAN), name)
+            )
+        return result
+
     def read_snapshot(
-        self, device: DeviceSummary, panel_code: str, *, partition: int = 1
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        partition: int = 1,
+        wifi: _wifi.WifiMode = "off",
     ) -> PanelSnapshot:
-        """Read all partitions, the selected partition's zones, and the communicator."""
+        """Poll once. Only network/full reads IPs; only signal/full scans."""
+        _wifi.validate_mode(wifi)
         if type(partition) is not int or partition < 1:
             raise ValueError("partition must be a positive integer")
 
         result: PanelSnapshot | ArmMERequestError
-        with self.panel_session(device, panel_code) as (sid, _):
+        with self.panel_session(device, panel_code) as (sid, info):
             try:
-                result = self._read_snapshot(device, panel_code, partition, sid)
+                snapshot = self._read_snapshot(device, panel_code, partition, sid)
+                result = replace(
+                    snapshot,
+                    wifi=self._wifi_diagnostics(device, sid, wifi)
+                    if wifi != "off"
+                    else None,
+                    signal_sim1=info.ss1,
+                    signal_sim2=info.ss2,
+                    sigfox_enabled=info.sigfox_enabled
+                    if isinstance(info.sigfox_enabled, bool)
+                    else None,
+                )
             except ArmMERequestError as error:
                 # Observe the close result before marking a failed read as retryable.
                 result = error
