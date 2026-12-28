@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import json
 import math
 from time import monotonic
@@ -72,6 +72,7 @@ from .models import (
     DeviceProperties,
     DeviceRealtimeProperties,
     DeviceSummary,
+    PanelHealth,
     PartitionStatus,
     TokenBundle,
     ZoneStatus,
@@ -107,6 +108,14 @@ def _before_open() -> Iterator[None]:
         raise PanelOpenNotSentError("Panel transaction could not start") from None
 
 
+class _TransportTimeout(_TransportError):
+    """Distinguish a timeout without retaining the request or response."""
+
+
+def _transport_error(error: BaseException) -> type[_TransportError]:
+    return _TransportTimeout if isinstance(error, TimeoutError) else _TransportError
+
+
 class _CloseNotSent(ArmMERequestError):
     """A transient failure acquiring a connection, before sending Close."""
 
@@ -125,6 +134,8 @@ class MonitoringSnapshot(_PartitionView):
     communicator_cached: bool = field(compare=False)
     wifi: _wifi.WifiDiagnostics | None = None
     sigfox_enabled: bool | None = None
+    health: PanelHealth = field(default_factory=PanelHealth)
+    wifi_report: _wifi.WifiReport = field(default_factory=_wifi.WifiReport)
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -229,8 +240,10 @@ class AsyncArmMEClient:
                 and not isinstance(err, aiohttp.ClientSSLError)
             ):
                 failure = _CloseNotSent
-        except (aiohttp.ClientError, TimeoutError, OSError):
-            pass
+            else:
+                failure = _transport_error(err)
+        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            failure = _transport_error(err)
         except ValueError:
             failure = ArmMERequestError
         else:
@@ -535,7 +548,7 @@ class AsyncArmMEClient:
 
     async def _wifi_diagnostics(
         self, device: DeviceSummary, sid: str, mode: _wifi.WifiMode
-    ) -> _wifi.WifiDiagnostics | None:
+    ) -> _wifi.Probe:
         # Bound the whole optional sequence, not each read independently.
         deadline = asyncio.get_running_loop().time() + 8
 
@@ -548,39 +561,34 @@ class AsyncArmMEClient:
                     status, data = await self._send("POST", path, payload=payload)
             except TimeoutError:
                 # Do not replace cancellation in _settle with an expired deadline.
-                return None
+                return _wifi.WifiOutcome.TIMEOUT
             if status == 401:
                 raise ArmMEAuthError("ArmME authentication rejected")
-            return data if status == 200 else None
+            return data if status == 200 else _wifi.WifiOutcome.REQUEST_FAILED
 
         async def post(path: str) -> object:
             if asyncio.get_running_loop().time() >= deadline:
-                return None
+                return _wifi.WifiOutcome.TIMEOUT
             try:
                 # Settle a dispatched POST before Close, even on cancellation.
                 return await _settle(asyncio.create_task(request(path)))
+            except _TransportTimeout:
+                return _wifi.WifiOutcome.TIMEOUT
+            except _TransportError:
+                return _wifi.WifiOutcome.REQUEST_FAILED
             except ArmMERequestError:
-                return None
+                return _wifi.WifiOutcome.INVALID_RESPONSE
 
-        result = _wifi.settings(await post(_wifi.SETTINGS))
-        if not result or not result.enabled:
-            return result
-        if not _wifi.confirmed(await post(_wifi.ROUTER)):
-            return result
-        result = replace(result, router_connected=True)
-        if _wifi.confirmed(await post(_wifi.SERVER)):
-            result = replace(result, server_connected=True)
-            if mode in ("network", "full"):
-                result = _wifi.with_connection_info(
-                    result, await post(_wifi.INFO), device.device_id
-                )
-        if mode in ("signal", "full") and (
-            name := _wifi.configured_network(await post(_wifi.NETWORK))
-        ):
-            result = replace(
-                result, signal_bars=_wifi.signal_bars(await post(_wifi.SCAN), name)
-            )
-        return result
+        probe = _wifi.Probe(mode, device.device_id)
+        steps = probe.steps()
+        path = next(steps, None)
+        while path is not None:
+            reply = await post(path)
+            try:
+                path = steps.send(reply)
+            except StopIteration:
+                break
+        return probe
 
     async def read_snapshot(
         self,
@@ -628,11 +636,7 @@ class AsyncArmMEClient:
                 if isinstance(zones, ApiFailure):
                     raise ArmMERequestError("Zone status unavailable")
                 com, cached = await self._communicator(device, sid)
-                diagnostics = (
-                    await self._wifi_diagnostics(device, sid, wifi)
-                    if wifi != "off"
-                    else None
-                )
+                probe = await self._wifi_diagnostics(device, sid, wifi)
             if com is not None and not cached and self._interval:
                 self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
             return MonitoringSnapshot(
@@ -644,7 +648,9 @@ class AsyncArmMEClient:
                 info.ss2,
                 com,
                 cached,
-                wifi=diagnostics,
+                wifi=probe.wifi,
+                wifi_report=probe.report,
+                health=PanelHealth.from_session(info, com),
                 sigfox_enabled=info.sigfox_enabled
                 if isinstance(info.sigfox_enabled, bool)
                 else None,

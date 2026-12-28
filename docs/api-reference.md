@@ -190,6 +190,20 @@ each request, not the whole poll. There is no background task or timer.
   after confirming the session has ended; persist any outstanding guard
   across automatic reloads. The SDK tracks it only on the current client.
 
+## Snapshot health
+
+Both HTTPS clients return `snapshot.health` (`PanelHealth`) from the existing
+Open and communicator responses. There is no additional session or query.
+`serial_ready`, `wireless_enabled` (peripheral radio, **not Wi-Fi**), and
+`always_available_enabled` reflect explicit Open flags. `serial_state` is
+a raw integer code, not a decoded connection state. An omitted value is
+`None`. These fields do not grant permissions or change session handling.
+
+`communicator_ac_failure` is independent of partition AC flags. It is
+`None` if the report or flag is missing. The async communicator cache
+applies to this field too. On the underlying `ComStatus`, check
+`ac_fail_reported` before reading the legacy boolean `ac_fail`.
+
 ## Optional Wi-Fi diagnostics
 
 Both HTTPS clients accept `read_snapshot(device, panel_code, wifi="status")`.
@@ -214,6 +228,21 @@ not that other radios are idle. A failed check is ambiguous: the unconfirmed
 value is `None`, not a disconnect or cellular fallback. SIM signal levels,
 the numeric Network property and `snapshot.sigfox_enabled` do not tell you
 which SIM or other radio is in use. The optional Sigfox flag comes from Open.
+
+`snapshot.wifi_report` is a `WifiReport` of three independent `WifiOutcome`
+values: `status` (association and server link), `network` (LAN details),
+and `signal` (configured network scan). Steps that were not attempted
+return `not_requested`. For example, a signal lookup can succeed even when
+`status` is `server_unconfirmed`. Status `ok` requires positive router
+and server confirmations. Negative replies do not prove a disconnect.
+`unsupported` and `disabled` require explicit settings. Only setting 4
+accepts binary 0/1 flags in addition to booleans; ambiguous rows never
+authorize a scan. A malformed reply, service failure or timeout returns
+`invalid_response`, `request_failed` or `timeout` for that check. A partial
+address set returns `partial`. `network_not_found` requires a scan with no
+matching SSID. No error messages, addresses or identifiers are included
+in the report. Authentication failures and unconfirmed session closure
+still raise instead of returning the snapshot.
 
 For the communicator’s **local Wi-Fi address**, not the phone’s or the
 public internet address, request `wifi="network"`. Use `await` with the async

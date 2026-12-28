@@ -9,7 +9,7 @@ import math
 import re
 from typing import Any
 
-from ._wifi import WifiDiagnostics
+from ._wifi import WifiDiagnostics, WifiReport
 
 _NUMBERED_STAY_FLAG = re.compile(r"StayArmed([1-9][0-9]*)")
 _REALTIME_PROPERTY_KEYS = frozenset(
@@ -636,15 +636,21 @@ class DeviceOpenInfo:
         ss1_raw = get_value("SS1")
         ss2_raw = get_value("SS2")
         serial_state_raw = get_value("SerialState")
+        # Keep optional telemetry out of the success/failure decision for Open.
+        serial_state: int | None = None
+        if type(serial_state_raw) is int:
+            serial_state = serial_state_raw
+        elif isinstance(serial_state_raw, str) and re.fullmatch(
+            r"-?[0-9]{1,10}", serial_state_raw
+        ):
+            serial_state = int(serial_state_raw)
         return DeviceOpenInfo(
             ss1=float(ss1_raw) if ss1_raw is not None else None,
             ss2=float(ss2_raw) if ss2_raw is not None else None,
             always_available_enabled=get_value("AlwaysAvailableEnabled"),
             wireless_enabled=get_value("WirelessEnabled"),
             sigfox_enabled=get_value("SigFoxEnabled"),
-            serial_state=int(serial_state_raw)
-            if serial_state_raw is not None
-            else None,
+            serial_state=serial_state,
             serial_ready=get_value("SerialReady"),
             version_number=get_value("VersionNumber"),
             has_panic=get_value("HasPanic"),
@@ -913,6 +919,8 @@ class ComStatus:
     outputs: list[bool]
     system_voltage: str | int | float | None
     version_number: str | None
+    # Preserve legacy constructor, equality and ac_fail=False for omitted flags.
+    ac_fail_reported: bool = field(default=True, kw_only=True, compare=False)
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> ComStatus:
@@ -924,10 +932,41 @@ class ComStatus:
             raise ValueError("Invalid communicator flag: AcFail")
         return ComStatus(
             ac_fail=ac_fail is True,
+            ac_fail_reported=ac_fail is not None,
             inputs=_communicator_flags(data, "Inputs"),
             outputs=_communicator_flags(data, "Outputs"),
             system_voltage=data.get("SystemVoltage"),
             version_number=data.get("VersionNumber"),
+        )
+
+
+@dataclass(frozen=True)
+class PanelHealth:
+    """Optional Open and communicator readings, not capability defaults."""
+
+    serial_ready: bool | None = None
+    serial_state: int | None = None
+    wireless_enabled: bool | None = None
+    always_available_enabled: bool | None = None
+    communicator_ac_failure: bool | None = None
+
+    @classmethod
+    def from_session(cls, info: DeviceOpenInfo, com: ComStatus | None) -> PanelHealth:
+        """Separate missing flags from reported clear states."""
+        return cls(
+            serial_ready=info.serial_ready
+            if isinstance(info.serial_ready, bool)
+            else None,
+            serial_state=info.serial_state,
+            wireless_enabled=info.wireless_enabled
+            if isinstance(info.wireless_enabled, bool)
+            else None,
+            always_available_enabled=info.always_available_enabled
+            if isinstance(info.always_available_enabled, bool)
+            else None,
+            communicator_ac_failure=com.ac_fail
+            if com is not None and com.ac_fail_reported
+            else None,
         )
 
 
@@ -969,6 +1008,8 @@ class PanelSnapshot(_PartitionView):
     sigfox_enabled: bool | None = None
     signal_sim1: float | None = None
     signal_sim2: float | None = None
+    health: PanelHealth = field(default_factory=PanelHealth)
+    wifi_report: WifiReport = field(default_factory=WifiReport)
 
 
 @dataclass(frozen=True)

@@ -1155,3 +1155,208 @@ async def test_network_auth_and_session_guard(monkeypatch: pytest.MonkeyPatch) -
             == cloud.calls.count("Close")
             == 2
         )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"Setting": "4", "IsAvailable": True, "Status": True},
+        {"Setting": 4, "IsAvailable": 1, "Status": 1},
+    ],
+)
+@_run
+async def test_wifi_legacy_settings(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
+) -> None:
+    """Support the setting encodings already understood by ComSettingStatus."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies["ComSettingsStatus"] = [[row]]
+        data = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert data.wifi and data.wifi.signal_bars == 2
+        assert data.wifi.active_path == "wifi"
+        assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([{"Setting": "4", "IsAvailable": 0, "Status": 1}], (False, None)),
+        ([{"Setting": 4, "IsAvailable": 1, "Status": 0}], (True, False)),
+        ([{"Setting": "4", "IsAvailable": 1, "Status": "1"}], (True, None)),
+        ([{"Setting": "4", "IsAvailable": 1, "Status": 2}], (True, None)),
+        ([{"Setting": 4, "IsAvailable": "1", "Status": 1}], None),
+        ([{"Setting": 4.0, "IsAvailable": 1, "Status": 1}], None),
+        ([{"Setting": "04", "IsAvailable": 1, "Status": 1}], None),
+        (
+            [
+                {"Setting": 4, "IsAvailable": True, "Status": True},
+                {"Setting": "4", "IsAvailable": 1, "Status": 1},
+            ],
+            None,
+        ),
+    ],
+)
+@_run
+async def test_wifi_skip_unconfirmed_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, object]],
+    expected: tuple[bool, bool | None] | None,
+) -> None:
+    """Do not infer support or start a scan from ambiguous or invalid flags."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ComSettingsStatus"] = [rows]
+        data = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
+        assert data.partitions and data.zones
+        assert (
+            (data.wifi.available, data.wifi.enabled) if data.wifi else None
+        ) == expected
+        assert cloud.calls == ["Token", *_POLL[:-1], _WIFI[0], "Close"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), (False, False), (True, True)],
+)
+@_run
+async def test_session_health_snapshot(
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, expected: bool | None
+) -> None:
+    """Keep clear flags distinct from omission without extra panel requests."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["Open"] = [
+            {
+                "Succeeded": True,
+                "SerialReady": value,
+                "SerialState": 0,
+                "WirelessEnabled": value,
+                "AlwaysAvailableEnabled": value,
+                "Message": "private-message",
+            }
+        ]
+        cloud.replies["ComStatus"] = [
+            {"SystemVoltage": 12.7} if value is None else {"AcFail": value}
+        ]
+        data = await client.read_snapshot(_DEVICE, _CODE)
+        assert data.health.serial_ready is expected
+        assert data.health.serial_state == 0
+        assert data.health.wireless_enabled is expected
+        assert data.health.always_available_enabled is expected
+        assert data.health.communicator_ac_failure is expected
+        assert data.communicator is not None
+        assert data.communicator.ac_fail is (value is True)
+        assert data.communicator.ac_fail_reported is (value is not None)
+        assert data.wifi_report.status == "not_requested"
+        assert "private-message" not in repr(data)
+        assert cloud.calls == ["Token", *_POLL]
+
+
+@pytest.mark.parametrize("raw", [True, 2.5, {}, "invalid"])
+@_run
+async def test_optional_open_telemetry_malformed(
+    monkeypatch: pytest.MonkeyPatch, raw: object
+) -> None:
+    """An unusable serial-state value must not change session handling."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["Open"] = [
+            {
+                "Succeeded": True,
+                "SerialState": raw,
+                "WirelessEnabled": "no",
+                "AlwaysAvailableEnabled": {},
+                "SerialReady": 2,
+            }
+        ]
+        data = await client.read_snapshot(_DEVICE, _CODE)
+        assert data.health.serial_state is data.health.serial_ready is None
+        assert (
+            data.health.wireless_enabled is data.health.always_available_enabled is None
+        )
+        assert data.partitions and data.zones
+        assert cloud.calls == ["Token", *_POLL]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "response", "status", "signal"),
+    [
+        ("ComSettingsStatus", [], "invalid_response", "not_requested"),
+        (
+            "ComSettingsStatus",
+            [{"Setting": 4, "IsAvailable": 0}],
+            "unsupported",
+            "not_requested",
+        ),
+        (
+            "ComSettingsStatus",
+            [{"Setting": 4, "IsAvailable": 1, "Status": 0}],
+            "disabled",
+            "not_requested",
+        ),
+        (
+            "ConnectionStatus",
+            {"Succeeded": False},
+            "router_unconfirmed",
+            "not_requested",
+        ),
+        ("ConnectionStatus", {"Succeeded": 1}, "invalid_response", "not_requested"),
+        ("LinkStatus", {"Succeeded": False}, "server_unconfirmed", "ok"),
+        ("LinkStatus", web.Response(status=503), "request_failed", "ok"),
+        ("LinkStatus", web.Response(text="not-json"), "invalid_response", "ok"),
+        ("GetSettings", {"Password": "private"}, "ok", "invalid_response"),
+        ("Scan", [{"SSID": "other", "Strength": 4}], "ok", "network_not_found"),
+        (
+            "Scan",
+            [{"SSID": "fixture-network", "Strength": 0}],
+            "ok",
+            "invalid_response",
+        ),
+        ("Scan", web.Response(status=503), "ok", "request_failed"),
+    ],
+)
+@_run
+async def test_wifi_private_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    response: object,
+    status: str,
+    signal: str,
+) -> None:
+    """Keep independent status and scan outcomes without retaining raw replies."""
+    async with _server(monkeypatch) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.replies[endpoint] = [response]
+        data = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
+        assert data.wifi_report.status == status
+        assert data.wifi_report.signal == signal
+        assert data.wifi_report.network == "not_requested"
+        assert data.partitions and data.zones and cloud.calls[-1] == "Close"
+        assert not any(
+            s in repr(data)
+            for s in ("fixture-network", "private", "other-network", _PASSWORD)
+        )
+
+
+@_run
+async def test_wifi_diagnostic_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Time out only the affected optional stage and finish the same session."""
+    async with _server(monkeypatch, request_timeout=0.25) as (cloud, client):
+        _wifi_replies(cloud)
+        cloud.pause_at = "LinkStatus"
+        try:
+            data = await client.read_snapshot(_DEVICE, _CODE, wifi="status")
+        finally:
+            cloud.resume.set()
+        assert data.wifi_report.status == "timeout"
+        assert data.wifi and data.wifi.router_connected
+        assert data.wifi.active_path is None and cloud.calls[-1] == "Close"
+
+
+@_run
+async def test_no_communicator_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No communicator telemetry is not a confirmed healthy power supply."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["ComStatus"] = [{}]
+        data = await client.read_snapshot(_DEVICE, _CODE)
+        assert data.communicator is None
+        assert data.health.communicator_ac_failure is None
+        assert data.partition_available

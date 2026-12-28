@@ -4,6 +4,13 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Add optional panel link flags, the raw serial state and a separately
+  reported communicator mains fault to HTTPS snapshots. Preserve the
+  existing AC boolean and distinguish missing readings.
+- Report Wi-Fi status, address and signal outcomes independently without
+  returning sensitive error details. Accept unambiguous binary settings
+  while keeping strict router and server confirmation checks.
+
 - Report an MQTT disconnect even if shutdown starts during the last broker
   read or cleanup. A normal stop remains silent and prevents reconnection.
 
