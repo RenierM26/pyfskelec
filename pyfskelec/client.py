@@ -26,7 +26,7 @@ import uuid
 
 import requests
 
-from . import _wifi
+from . import _assignments, _wifi
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -108,6 +108,7 @@ from .models import (
     PartitionStatus,
     PingResult,
     TokenBundle,
+    ZoneAssignments,
     ZoneStatus,
 )
 
@@ -1171,6 +1172,30 @@ class ArmMEClient:
                 break
         return probe
 
+    def _zone_assignments(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        partition: int,
+        sid: str,
+        limit: int | None,
+    ) -> ZoneAssignments | None:
+        if limit is None:
+            return None
+        path = _assignments.assignment_path(
+            device, panel_code, partition, self.client_id, sid
+        )
+        # One optional GET in the open session, with no redirects or retries.
+        try:
+            response = self._send("GET", path, allow_redirects=False)
+            status = response.status_code
+            data = self._decode_json(response, path) if status == 200 else None
+        except (ArmMERequestError, ValueError, RecursionError):
+            return None
+        if status == 401:
+            raise ArmMEAuthError("ArmME authentication rejected")
+        return _assignments.parse_assignments(data, partition, limit)
+
     def read_snapshot(
         self,
         device: DeviceSummary,
@@ -1179,26 +1204,39 @@ class ArmMEClient:
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
         capability: DeviceCapability | None = None,
+        include_zone_assignments: bool = False,
     ) -> PanelSnapshot:
         """Poll once, using the supplied capability to select the status route.
 
         Only network/full reads IPs; only signal/full scans.
+        Opt into separate zone membership with a current capability.
         """
         _wifi.validate_mode(wifi)
         if type(partition) is not int or partition < 1:
             raise ValueError("partition must be a positive integer")
 
         single = use_single_partition_status(device, capability, partition)
+        limit = _assignments.assignment_limit(
+            device,
+            capability,
+            partition,
+            panel_code,
+            requested=include_zone_assignments,
+        )
         result: PanelSnapshot | ArmMERequestError
         with self.panel_session(device, panel_code) as (sid, info):
             try:
                 snapshot = self._read_snapshot(
                     device, panel_code, partition, sid, single=single
                 )
+                assignments = self._zone_assignments(
+                    device, panel_code, partition, sid, limit
+                )
                 probe = self._wifi_diagnostics(device, sid, wifi)
                 result = replace(
                     snapshot,
                     wifi=probe.wifi,
+                    zone_assignments=assignments,
                     wifi_report=probe.report,
                     health=PanelHealth.from_session(info, snapshot.communicator),
                     signal_sim1=info.ss1,

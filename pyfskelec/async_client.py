@@ -12,7 +12,7 @@ import math
 from time import monotonic
 from typing import Any
 
-from . import _wifi
+from . import _assignments, _wifi
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -78,6 +78,7 @@ from .models import (
     PanelHealth,
     PartitionStatus,
     TokenBundle,
+    ZoneAssignments,
     ZoneStatus,
     _PartitionView,
 )
@@ -140,6 +141,7 @@ class MonitoringSnapshot(_PartitionView):
     health: PanelHealth = field(default_factory=PanelHealth)
     wifi_report: _wifi.WifiReport = field(default_factory=_wifi.WifiReport)
     single_partition: PartitionStatus | None = None
+    zone_assignments: ZoneAssignments | None = field(default=None, repr=False)
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -594,6 +596,28 @@ class AsyncArmMEClient:
                 break
         return probe
 
+    async def _zone_assignments(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        partition: int,
+        sid: str,
+        limit: int | None,
+    ) -> ZoneAssignments | None:
+        if limit is None:
+            return None
+        path = _assignments.assignment_path(
+            device, panel_code, partition, DEFAULT_CLIENT_ID, sid
+        )
+        # One optional GET in the open session, with no redirects or retries.
+        try:
+            status, data = await self._send("GET", path)
+        except ArmMERequestError:
+            return None
+        if status == 401:
+            raise ArmMEAuthError("ArmME authentication rejected")
+        return _assignments.parse_assignments(data, partition, limit)
+
     async def read_snapshot(
         self,
         device: DeviceSummary,
@@ -602,10 +626,12 @@ class AsyncArmMEClient:
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
         capability: DeviceCapability | None = None,
+        include_zone_assignments: bool = False,
     ) -> MonitoringSnapshot:
         """Poll once, using the supplied capability to select the status route.
 
         Only network/full reads IPs; only signal/full scans.
+        Opt into separate zone membership with a current capability.
         """
         _wifi.validate_mode(wifi)
         if any(
@@ -618,6 +644,13 @@ class AsyncArmMEClient:
         if not valid_panel_code(panel_code):
             raise ValueError("panel_code must be a string of digits")
         single = use_single_partition_status(device, capability, partition)
+        limit = _assignments.assignment_limit(
+            device,
+            capability,
+            partition,
+            panel_code,
+            requested=include_zone_assignments,
+        )
         async with self._lock:
             async with self._panel(device, panel_code) as info:
                 sid = new_session_id()
@@ -656,6 +689,9 @@ class AsyncArmMEClient:
                 if isinstance(zones, ApiFailure):
                     raise ArmMERequestError("Zone status unavailable")
                 com, cached = await self._communicator(device, sid)
+                assignments = await self._zone_assignments(
+                    device, panel_code, partition, sid, limit
+                )
                 probe = await self._wifi_diagnostics(device, sid, wifi)
             if com is not None and not cached and self._interval:
                 self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
@@ -671,6 +707,7 @@ class AsyncArmMEClient:
                 wifi=probe.wifi,
                 wifi_report=probe.report,
                 single_partition=selected,
+                zone_assignments=assignments,
                 health=PanelHealth.from_session(info, com),
                 sigfox_enabled=info.sigfox_enabled
                 if isinstance(info.sigfox_enabled, bool)
