@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from .exceptions import ArmMERequestError
-from .models import DeviceCapability, DeviceConfigNames, DeviceSummary, PartitionStatus
+from .exceptions import ArmMERequestError, PanelIdentityError
+from .models import (
+    DeviceCapability,
+    DeviceConfigNames,
+    DeviceProperties,
+    DeviceSummary,
+    PartitionStatus,
+)
 
 # Guard against corrupt counts; these are fan-out limits, not model defaults.
 MAX_PARTITIONS = 64
@@ -39,6 +45,39 @@ class PanelInventory:
     disarm: bool
 
 
+def resolve_panel_metadata(
+    device: DeviceSummary,
+    properties: DeviceProperties,
+    *,
+    verify_id: bool = True,
+    numeric_fallback: bool = False,
+) -> tuple[DeviceSummary, DeviceConfigNames]:
+    """Bind a late serial and accept names only for the requested device.
+
+    Strict by default. Legacy callers can ignore unrelated labels or rely on
+    the numeric listing when properties provide no serial. A conflicting
+    serial is never accepted, even in those compatibility modes.
+    """
+    if not device.https_eligible:
+        raise PanelIdentityError("Ineligible HTTPS device")
+    if (
+        device.serial_no
+        and properties.serial_no
+        and properties.serial_no != device.serial_no
+    ):
+        raise PanelIdentityError("Inconsistent serial numbers")
+    if (
+        type(properties.device_id) is not int
+        or properties.device_id != device.device_id
+    ):
+        if verify_id and (not numeric_fallback or properties.serial_no):
+            raise PanelIdentityError("Unexpected device ID")
+        return device, DeviceConfigNames.from_json_string(None)
+    if not device.serial_no and properties.serial_no:
+        device = replace(device, serial_no=properties.serial_no)
+    return device, properties.names_for(device.device_id, serial_no=device.serial_no)
+
+
 def panel_inventory(
     device: DeviceSummary,
     capability: DeviceCapability,
@@ -46,13 +85,8 @@ def panel_inventory(
 ) -> PanelInventory:
     """Enumerate original one-based targets, without using names as grants."""
     if (
-        device.enabled is not True
-        or any(
-            type(n) is not int or n < 1
-            for n in (device.device_id, device.device_type_id)
-        )
-        or device.is_rest is False
-        or device.device_type_id != capability.device_type_id
+        not device.https_eligible
+        or not capability.matches_device(device)
         or capability.rest_api is False
         or capability.has_panel is False
     ):

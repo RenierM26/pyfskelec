@@ -20,6 +20,10 @@ class ArmMERequestError(ArmMEError):
     """Raised when an API request fails or returns an invalid response."""
 
 
+class PanelIdentityError(ArmMERequestError):
+    """The requested device and the provider's metadata disagree."""
+
+
 class PanelOpenNotSentError(ArmMERequestError):
     """Open was not sent. A later read is safe; never queue a command."""
 

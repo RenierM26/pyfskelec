@@ -106,8 +106,9 @@ Use metadata for the **same verified device**. No panel code is needed to list
 assigned partitions, zone slots or named profiles:
 
 ```python
-from pyfskelec import panel_inventory
+from pyfskelec import panel_inventory, resolve_panel_metadata
 
+device, names = resolve_panel_metadata(device, properties)
 catalog = panel_inventory(device, capability, names)
 for profile in catalog.profiles:
     print(profile.number, profile.name)
@@ -127,11 +128,25 @@ batch = await client.read_panel(
     capability=capability,
     partition=primary,
     include_zone_assignments=True,
+    names=names,
 )
-for number, row in batch.primary.partition_statuses.items():
-    for profile in catalog.profiles:
-        active = profile.active(row)  # True, False or None if not reported
+partition = batch.partition(primary)
+if partition is not None:
+    state = partition.alarm_state
+    modes = partition.supported_modes
+    for profile in partition.stay_profiles:
+        active = profile.active  # True, False or None if not reported
+zone = batch.zone(12)
+members = batch.zone_partitions(12)
+eligible = batch.can_bypass(primary, 12)
 ```
+
+These lookups are local. A missing or unauthorized partition returns
+`None`. The active profile numbers are `None` if no active profile is
+reported and the flags are incomplete; an empty tuple means all are clear.
+Supported modes and bypass eligibility are **not** permission to write.
+Check caller policy, fresh identity, access, and observed state before
+using the SDK's verified commands.
 
 Refresh account scope and capabilities periodically. The primary must be in
 scope. The batch reads bulk status once if advertised, otherwise individual
@@ -144,6 +159,12 @@ remains scoped: `primary.zones`, `extra_zones`, optional `assignments` and
 1 or deduplicate by equal readings. Skip membership between discovery
 checks if caching it for an unchanged scope. Do not retry a refused Open
 or unconfirmed Close. Existing `read_snapshot` behavior is unchanged.
+
+If only the primary zone list is needed, pass `zone_partitions=(primary,)`
+to `read_panel`. This reduces eight zone requests to one on an eight-partition
+panel without dropping alarm states. Omit the argument to read zones for
+every reporting partition. See [the async API](docs/api-reference.md#async-https-monitoring)
+for selecting additional sources.
 
 Both verified clients accept `allow_single_arm=True` on
 `set_partition_mode` to allow advertised Away, Sleep and numbered Stay

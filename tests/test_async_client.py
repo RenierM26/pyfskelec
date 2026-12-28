@@ -1662,3 +1662,230 @@ async def test_batch_rejected_login(monkeypatch: pytest.MonkeyPatch) -> None:
             "PartitionStatus",
             "Close",
         ]
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@_run
+async def test_zone_scope_keeps_statuses(
+    monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    """A zone filter never narrows the alarms or changes the primary selector."""
+    async with _server(monkeypatch) as (cloud, client):
+        rows = [
+            {"Partition": n, "Alarmed": False, "AwayArmed": n == 2} for n in range(1, 9)
+        ]
+        cloud.replies["PartitionStatusAll"] = [rows]
+        cloud.replies["PartitionStatus"] = [rows[6], rows[1]]
+        cloud.replies["ZoneStatus"] = [
+            [{"ZoneId": 1, "IsActive": True, "Bypassed": False}]
+        ]
+        cloud.replies["ZonePartitionStatus"] = [[{"Zone": 1, "IsInPartition": True}]]
+        batch = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            capability=_inventory_cap(bulk=bulk),
+            partition=7,
+            zone_partitions=(7,),
+        )
+        assert set(batch.primary.partition_statuses) == {2, 7}
+        assert batch.primary.partition_statuses[2].away_armed
+        assert batch.primary.zones[0].is_active and not batch.extra_zones
+        assert batch.identified_zones == {7: {1}}
+        assert set(batch.assignments) == {7}
+        assert [int(p.split("/")[7]) for p in cloud.paths if "/Zone" in p] == [7, 7]
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            *(["PartitionStatusAll"] if bulk else ["PartitionStatus"] * 2),
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ComStatus",
+            "Close",
+        ]
+
+
+@pytest.mark.parametrize(
+    "selection", [(), (2,), (7, 1), (7, 9), (7, 7), (7, True), (7, 2.0), (7, "2"), "7"]
+)
+@_run
+async def test_zone_scope_validation(
+    monkeypatch: pytest.MonkeyPatch, selection: Any
+) -> None:
+    """Reject invalid, unauthorized or primary-less selections before Open."""
+    async with _server(monkeypatch) as (cloud, client):
+        with pytest.raises(ArmMERequestError):
+            await client.read_panel(
+                _SCOPED,
+                _CODE,
+                capability=_inventory_cap(),
+                partition=7,
+                zone_partitions=selection,
+            )
+        assert cloud.calls == ["Token"]
+
+
+@_run
+async def test_zone_scope_missing_primary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never fill a gap in the primary status from an otherwise visible sibling."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [{"Partition": n, "Alarmed": False, "AwayArmed": False} for n in (1, 2)]
+        ]
+        batch = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            capability=_inventory_cap(),
+            partition=7,
+            zone_partitions=(7,),
+        )
+        assert set(batch.primary.partition_statuses) == {2}
+        assert not batch.primary.partition_available
+        assert not batch.primary.zones and not batch.extra_zones
+        assert not batch.assignments and not batch.identified_zones
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ComStatus",
+            "Close",
+        ]
+
+
+@_run
+async def test_zone_scope_auth_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired login during a selected read stops the batch without a retry."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [
+                {"Partition": n, "Alarmed": False, "AwayArmed": False}
+                for n in range(1, 9)
+            ]
+        ]
+        cloud.replies["ZoneStatus"] = [web.json_response({}, status=401)]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_panel(
+                _SCOPED,
+                _CODE,
+                capability=_inventory_cap(),
+                partition=2,
+                zone_partitions=(2,),
+            )
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "Close",
+        ]
+
+
+@_run
+async def test_zone_scope_subset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read selected sources in normal primary-first order, without probing others."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [
+                {"Partition": n, "Alarmed": False, "AwayArmed": False}
+                for n in range(1, 9)
+            ]
+        ]
+        batch = await client.read_panel(
+            _DEVICE,
+            _CODE,
+            capability=replace(_inventory_cap(), zone_partition_status=False),
+            partition=7,
+            zone_partitions=(2, 7),
+        )
+        assert len(batch.primary.partition_statuses) == 8
+        assert batch.primary.zones and set(batch.extra_zones) == {2}
+        assert set(batch.identified_zones) == {2, 7} and not batch.assignments
+        assert [int(p.split("/")[7]) for p in cloud.paths if "/ZoneStatus/" in p] == [
+            7,
+            2,
+        ]
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "ZoneStatus",
+            "ComStatus",
+            "Close",
+        ]
+
+
+@_run
+async def test_cancel_selected_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancellation during the selected read still closes the single session."""
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.pause_at = "ZoneStatus"
+        task = asyncio.create_task(
+            client.read_panel(
+                _DEVICE,
+                _CODE,
+                capability=_inventory_cap(),
+                partition=1,
+                zone_partitions=(1,),
+            )
+        )
+        await cloud.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "Close",
+        ]
+        cloud.resume.set()
+
+
+@_run
+async def test_read_panel_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The async result is directly usable without a second metadata or status read."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [
+                {
+                    "Partition": n,
+                    "Alarmed": False,
+                    "AwayArmed": False,
+                    "StayArmed3": n == 7,
+                }
+                for n in range(1, 9)
+            ]
+        ]
+        cloud.replies["ZoneStatus"] = [
+            [{"ZoneId": 1, "IsActive": True, "Bypassed": False}]
+        ]
+        cloud.replies["ZonePartitionStatus"] = [[{"Zone": 1, "IsInPartition": True}]]
+        panel = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            partition=7,
+            capability=_inventory_cap(),
+            zone_partitions=(7,),
+            names=DeviceConfigNames.from_json_string(
+                '{"ButtonNames":{"StayArm3":"Garden"}}'
+            ),
+        )
+        partition = panel.partition(7)
+        assert partition and partition.stay_profiles[2].name == "Garden"
+        assert partition.active_stay_profiles == (3,) and partition.supported_modes == {
+            "stay"
+        }
+        assert panel.partition(2) and not panel.partition(1)
+        assert (
+            panel.zone_partitions(1) == (7,) and panel.zone(1) and not panel.zone(1, 2)
+        )
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ComStatus",
+            "Close",
+        ]

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from ._controls import bypass_blocked_reason, control_blocked_reason, valid_panel_code
+from ._controls import (
+    PartitionMode,
+    bypass_blocked_reason,
+    control_blocked_reason,
+    supported_modes,
+    valid_panel_code,
+)
 from ._wifi import WifiDiagnostics, WifiMode, WifiOutcome, WifiReport
 from .client import ArmMEClient, new_session_id
 from .exceptions import (
@@ -11,12 +17,18 @@ from .exceptions import (
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
+    PanelIdentityError,
     PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
     PartitionStateRejectedError,
 )
-from .inventory import PanelInventory, StayProfile, panel_inventory
+from .inventory import (
+    PanelInventory,
+    StayProfile,
+    panel_inventory,
+    resolve_panel_metadata,
+)
 from .models import (
     AccountProfile,
     AccountSubscriptions,
@@ -69,6 +81,7 @@ __all__ = [
     "DeviceSummary",
     "OperationResult",
     "PanelHealth",
+    "PanelIdentityError",
     "PanelInventory",
     "PanelOpenNotSentError",
     "PanelOpenRejectedError",
@@ -76,6 +89,7 @@ __all__ = [
     "PanelSnapshot",
     "PanelStateUpdate",
     "PartitionAccess",
+    "PartitionMode",
     "PartitionStateRejectedError",
     "PartitionStatus",
     "PingResult",
@@ -91,5 +105,7 @@ __all__ = [
     "control_blocked_reason",
     "new_session_id",
     "panel_inventory",
+    "resolve_panel_metadata",
+    "supported_modes",
     "valid_panel_code",
 ]

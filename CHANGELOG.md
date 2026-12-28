@@ -4,6 +4,14 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Return a compatible PanelView from read_panel. Resolve scoped status,
+  named Stay flags, supported modes, zone membership and bypass eligibility
+  locally. Share HTTPS identity checks and expose a Wi-Fi scan dispatch trace.
+
+- Limit zone reads in `AsyncArmMEClient.read_panel` with the optional
+  `zone_partitions` tuple. Alarm monitoring still covers all assigned
+  partitions. Omitting the argument preserves the existing behavior.
+
 ## [0.3.10](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.10) — 2026-12-28
 
 - Discover assigned HTTPS partitions and named Stay profiles from metadata.
