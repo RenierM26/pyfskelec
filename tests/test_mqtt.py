@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import asdict
 import re
 import ssl
 from threading import Event
 import traceback
+from typing import Any
 from unittest.mock import Mock, call
 
 from paho.mqtt import client as mqtt
@@ -978,3 +980,414 @@ def test_armme_startup_waiting_for_panel(
     assert broker_client.publish.call_count == 3
     broker_client.connect.assert_called_once()
     broker_client.disconnect.assert_called_once()
+
+
+def test_armme_diagnostic_topics_are_passive(broker_client: Mock) -> None:
+    """Project typed settings, safe sections and repeated requests, not state."""
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=6),
+            _frame(
+                broker_client,
+                b'{"SPA":true,"SPU":false,"SRA":true,"CSD":false,'
+                b'"ATT":0,"AFD":1,"ARD":2,"LBD":3,"SFM":4,"SNC":5,"CNC":6,'
+                b'"ZNS":[],"INP":[{"name":"private"}],"OTS":[1,2]}',
+                "Settings",
+            ),
+            _frame(
+                broker_client,
+                b'{"SET":{"SSI":"private","PWD":"private"},'
+                b'"INF":{"LIP":"private"},"NSD":{"NTS":[{"SSI":"private","RSI":-77}]}}',
+                "Wifi",
+            ),
+            _frame(broker_client, b'{"FWV":"private","PIN":"private"}', "Request"),
+            _frame(broker_client, b'{"FWV":"private","PIN":"private"}', "Request"),
+            _frame(
+                broker_client,
+                b'{"DST":{"IND":77,"TMP":true},"SET":{"serial":"private"},'
+                b'"CMD":{"OUT":"private"},"private":{}}',
+                "WTT",
+            ),
+            _frame(broker_client, b'{"GSS":40}', "Status"),
+            _frame(broker_client, b'{"NSD":{"NTS":[]}}', "Wifi"),
+            _frame(broker_client, b'{"SPU":true}', "Settings"),
+            _frame(broker_client, b'{"GSS":45}', "Status"),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_diagnostic=reports.append,
+    )
+    first = next(stream)
+    assert (
+        first.snapshot is not None
+        and first.snapshot.communicator.gsm_signal_strength == 40
+    )
+    assert first.snapshot.communicator.firmware_version is None
+    assert first.startup is not None and first.startup.messages_received == 6
+    assert (
+        first.startup.messages_diagnostic == 5 and first.startup.messages_decoded == 1
+    )
+    assert first.startup.messages_ignored == 0
+    assert [r.topic for r in reports] == [
+        "Settings",
+        "Wifi",
+        "Request",
+        "Request",
+        "WTT",
+    ]
+    assert reports[0].settings == panel_mqtt.MqttCommunicatorSettings(
+        send_panel_account_code=True,
+        send_power_up=False,
+        send_rf_auto_test=True,
+        auto_test_timer=0,
+        ac_fail_delay=1,
+        ac_restore_delay=2,
+        low_battery_delay=3,
+        serial_format=4,
+        serial_no_comms_timer=5,
+        contact_no_comms_timer=6,
+        suppress_dial_tone=False,
+        zone_count=0,
+        input_count=1,
+        output_count=2,
+    )
+    assert (
+        reports[1].sections == ("SET", "INF", "NSD") and reports[1].network_count == 1
+    )
+    assert reports[2] == reports[3] == panel_mqtt.ArmMEMqttDiagnostic(topic="Request")
+    assert reports[4].sections == ("SET", "DST", "CMD")
+    second = next(stream)
+    assert second.startup is None and second.snapshot is not None
+    assert second.snapshot.communicator.gsm_signal_strength == 45
+    assert reports[5].network_count == 0
+    partial = reports[6].settings
+    assert partial and partial.send_power_up and partial.input_count is None
+    stream.close()
+    broker_client.subscribe.assert_called_once_with(
+        [
+            (f"{_OUT}/{topic}", 0)
+            for topic in ("Status", "Info", "Settings", "Wifi", "Request", "WTT")
+        ]
+    )
+    broker_client.publish.assert_called_once_with(
+        f"{_IN}/Info", b'{"REQ":true}', qos=2, retain=False
+    )
+    for private in ("private", "98765", "-77", "Dev/ArmMe"):
+        assert private not in str([asdict(report) for report in reports])
+
+
+def test_armme_diagnostic_filters(broker_client: Mock) -> None:
+    """Drop early, retained, other-device and malformed reports before dispatch."""
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            _step(lambda: _connected(broker_client)),
+            _frame(broker_client, b'{"ATT":1}', "Settings"),
+            _step(lambda: _subscribed(broker_client, count=4, qos=0)),
+            _frame(broker_client, b'{"ATT":2}', "Settings", retained=True),
+            _step(
+                lambda: _message(
+                    broker_client, b'{"ATT":3}', topic="Dev/ArmMe/v1/Out/1/Settings"
+                )
+            ),
+            _frame(broker_client, b'{"ATT":1,"ATT":2}', "Settings"),
+            _frame(broker_client, b'{"ATT":true}', "Settings"),
+            _frame(broker_client, b'{"ATT":2,"SPU":0}', "Settings"),
+            _frame(broker_client, b'{"INP":{}}', "Settings"),
+            _frame(broker_client, b'{"unknown":"private"}', "Settings"),
+            _frame(broker_client, b'{"NSD":{"NTS":"private"}}', "Wifi"),
+            _frame(broker_client, b'{"SET":[]}', "Wifi"),
+            _frame(broker_client, b'{"INF":{"LIP":"x","LIP":"y"}}', "Wifi"),
+            _frame(broker_client, b'{"SET":{},"INF":null}', "Wifi"),
+            _frame(broker_client, b'{"SET":{}}', "WTT"),
+            _frame(broker_client, b"{}", "Request"),
+            _frame(broker_client, b'{"SET":{}}', "Wifi"),
+            _frame(broker_client, b'{"GSS":0}', "Status"),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("Wifi", "Settings"),
+    )
+    update = next(stream)
+    stream.close()
+    assert update.startup is not None and update.startup.messages_diagnostic == 1
+    assert (
+        update.startup.messages_retained == update.startup.messages_before_request == 1
+    )
+    assert reports == [panel_mqtt.ArmMEMqttDiagnostic(topic="Wifi", sections=("SET",))]
+    broker_client.subscribe.assert_called_once_with(
+        [(f"{_OUT}/{name}", 0) for name in ("Status", "Info", "Wifi", "Settings")]
+    )
+
+
+@pytest.mark.parametrize("panel_code", [None, _PIN])
+def test_armme_diagnostics_do_not_satisfy_startup(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, panel_code: str | None
+) -> None:
+    """Emit diagnostics even without usable state, without opening extra sessions."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=6 if panel_code else 5),
+            _frame(
+                broker_client,
+                b'{"FWV":"private","PST":[{"IND":1,"STA":512}]}',
+                "Request",
+            ),
+            _frame(
+                broker_client, b'{"RED":{},"LEA":{},"DEL":{},"LAC":{},"RST":{}}', "WTT"
+            ),
+            _frame(broker_client, b'{"SFM":4}', "Settings"),
+            _step(lambda: setattr(clock, "return_value", 16)),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=panel_code,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("Request", "WTT", "Settings"),
+    )
+    with pytest.raises(panel_mqtt.ArmMEMqttInitialTimeout) as exc:
+        next(stream)
+    assert exc.value.startup.messages_diagnostic == len(reports) == 3
+    assert exc.value.startup.messages_decoded == exc.value.startup.messages_ignored == 0
+    assert reports[1].sections == ("RED", "LEA", "DEL", "LAC", "RST")
+    assert broker_client.publish.call_count == (3 if panel_code else 1)
+    broker_client.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (),
+        ("Panel",),
+        ("Command",),
+        ("Settings", "Settings"),
+        ("#",),
+        ("+",),
+        ("Wifi/+",),
+        ("Status",),
+        ("wifi",),
+        "Settings",
+        ["Wifi"],
+        (1,),
+    ],
+)
+def test_armme_diagnostics_reject_invalid_channels(
+    broker_client: Mock, bad: Any
+) -> None:
+    """Only accept exact safe topic names before making any connection."""
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_diagnostic=lambda _: None,
+        diagnostic_topics=bad,
+    )
+    with pytest.raises(ValueError, match="diagnostic topics"):
+        next(stream)
+    broker_client.connect.assert_not_called()
+
+
+def test_armme_diagnostics_require_callback(broker_client: Mock) -> None:
+    """A list alone must not subscribe to potentially sensitive topics."""
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        diagnostic_topics=("Wifi",),
+    )
+    with pytest.raises(ValueError, match="requires on_diagnostic"):
+        next(stream)
+    broker_client.connect.assert_not_called()
+
+
+def test_armme_diagnostic_callback_error_is_terminal(
+    broker_client: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """User callbacks cannot cause a retry or spill details through Paho."""
+
+    def fail(_report: panel_mqtt.ArmMEMqttDiagnostic) -> None:
+        raise OSError("callback-private-details")
+
+    _drive(
+        broker_client,
+        [*_start(broker_client, count=4), _frame(broker_client, b"{}", "Request")],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        diagnostic_topics=("Request",),
+        on_diagnostic=fail,
+        reconnect_delay=0.01,
+    )
+    with pytest.raises(ArmMERequestError, match="diagnostic callback failed") as exc:
+        next(stream)
+    assert "callback-private-details" not in "".join(
+        traceback.format_exception(exc.value)
+    )
+    assert "callback-private-details" not in caplog.text
+    broker_client.connect.assert_called_once()
+    broker_client.disconnect.assert_called_once()
+    assert broker_client.publish.call_count == 3
+
+
+def test_armme_diagnostics_do_not_acknowledge_renewal(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A passive frame is not a panel reply and must not let a PIN be replayed."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=4),
+            _frame(broker_client, _PST),
+            _step(lambda: setattr(clock, "return_value", 171)),
+            _frame(
+                broker_client,
+                b'{"CON":{"STA":true},"PST":[{"IND":2,"STA":512}]}',
+                "Request",
+            ),
+            _step(lambda: setattr(clock, "return_value", 350)),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("Request",),
+    )
+    assert next(stream).available
+    with pytest.raises(ArmMERequestError, match="renewing"):
+        next(stream)
+    assert [x.topic for x in reports] == ["Request"]
+    assert broker_client.publish.call_count == 4
+    broker_client.disconnect.assert_called_once()
+
+
+def test_armme_diagnostics_reconnect(broker_client: Mock) -> None:
+    """Each connection has fresh counters and the same selected topic set."""
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=3),
+            _frame(broker_client, b'{"SET":{"PWD":"private"}}', "Wifi"),
+            _frame(broker_client, b'{"GSS":0}', "Status"),
+            mqtt.MQTT_ERR_CONN_LOST,
+            *_start(broker_client, count=3),
+            _frame(broker_client, b'{"GSS":0}', "Status"),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("Wifi",),
+        reconnect_delay=0.001,
+    )
+    a = next(stream)
+    assert a.startup is not None and a.startup.messages_diagnostic == 1
+    lost = next(stream)
+    assert not lost.available and lost.startup is None
+    b = next(stream)
+    assert b.startup is not None and b.startup.messages_diagnostic == 0
+    assert len(reports) == 1
+    assert broker_client.subscribe.call_count == 2
+    assert (
+        broker_client.subscribe.call_args_list[0]
+        == broker_client.subscribe.call_args_list[1]
+    )
+    stream.close()
+
+
+def test_armme_diagnostic_denial_before_pin(broker_client: Mock) -> None:
+    """One denied topic prevents all startup publications, including the PIN."""
+
+    def acknowledge() -> None:
+        accepted = ReasonCode(PacketTypes.SUBACK, "Granted QoS 0")
+        refused = ReasonCode(PacketTypes.SUBACK, "Unspecified error")
+        broker_client.on_subscribe(
+            broker_client, None, 7, [accepted] * 6 + [refused], None
+        )
+
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client, [_step(lambda: _connected(broker_client)), _step(acknowledge)]
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_diagnostic=reports.append,
+        reconnect_delay=0.01,
+    )
+    with pytest.raises(ArmMERequestError, match="did not accept all requested topics"):
+        next(stream)
+    broker_client.publish.assert_not_called()
+    broker_client.connect.assert_called_once()
+    broker_client.disconnect.assert_called_once()
+    assert not reports
+
+
+def test_armme_diagnostics_malformed_then_valid(broker_client: Mock) -> None:
+    """Unrecognized and malformed WTT or Request frames cannot leak or break the stream."""
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=4),
+            _frame(broker_client, b'{"unverified":"private"}', "WTT"),
+            _frame(broker_client, b'{"SET":{},"CMD":42}', "WTT"),
+            _frame(broker_client, b"not json", "Request"),
+            _frame(broker_client, b"[]", "Request"),
+            _frame(broker_client, b"\xff", "Request"),
+            _frame(broker_client, b'{"SET":{},"SET":{}}', "WTT"),
+            _frame(broker_client, b"{}", "Request"),
+            _frame(broker_client, b'{"CMD":{"OUT":"private"}}', "WTT"),
+            _frame(broker_client, b'{"GSS":42}', "Status"),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("WTT", "Request"),
+    )
+    update = next(stream)
+    stream.close()
+    assert update.startup is not None and update.startup.messages_ignored == 6
+    assert update.startup.messages_diagnostic == 2
+    assert [r.topic for r in reports] == ["Request", "WTT"]
+    assert reports[1].sections == ("CMD",)
+    assert "private" not in repr(reports)

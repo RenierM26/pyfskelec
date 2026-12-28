@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Optionally observe Settings, Wifi, Request and WTT over ArmME MQTT.
+  Receive only selected, redacted diagnostics through a callback. This
+  does not send setting, scan or control requests or change startup rules.
+
 - Report MQTT startup progress on the first ArmME update and on initial
   timeout. Check acknowledgement flags and message counts without exposing
   topics, payloads or credentials. Existing request error handlers still work.

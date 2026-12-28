@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 import json
 from typing import Any, Literal
 
@@ -54,6 +54,40 @@ class MqttCommunicatorStatus:
     sim_last_four: str | None = field(default=None, repr=False)
 
 
+type ArmMEMqttTopic = Literal["Settings", "Wifi", "Request", "WTT"]
+DIAGNOSTIC_TOPICS: tuple[ArmMEMqttTopic, ...] = ("Settings", "Wifi", "Request", "WTT")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MqttCommunicatorSettings:
+    """Fields in one Settings message. Timers are raw, with no assumed units."""
+
+    send_panel_account_code: bool | None
+    send_power_up: bool | None
+    send_rf_auto_test: bool | None
+    auto_test_timer: int | None
+    ac_fail_delay: int | None
+    ac_restore_delay: int | None
+    low_battery_delay: int | None
+    serial_format: int | None
+    serial_no_comms_timer: int | None
+    contact_no_comms_timer: int | None
+    suppress_dial_tone: bool | None
+    zone_count: int | None
+    input_count: int | None
+    output_count: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ArmMEMqttDiagnostic:
+    """One passive report. No raw topic, names, addresses or command contents."""
+
+    topic: ArmMEMqttTopic
+    settings: MqttCommunicatorSettings | None = None
+    sections: tuple[str, ...] = ()
+    network_count: int | None = None
+
+
 @dataclass(frozen=True)
 class ArmMEMqttSnapshot:
     """Only values seen on this connection, keyed by the reported indices."""
@@ -75,11 +109,12 @@ class ArmMEMqttStartup:
     messages_retained: int = 0
     messages_before_request: int = 0
     messages_decoded: int = 0
+    messages_diagnostic: int = 0
 
     @property
     def messages_ignored(self) -> int:
-        """Frames without a usable snapshot, including partial panel state."""
-        return self.messages_received - self.messages_decoded
+        """Frames yielding neither a usable snapshot nor a diagnostic."""
+        return self.messages_received - self.messages_decoded - self.messages_diagnostic
 
 
 @dataclass(frozen=True)
@@ -188,6 +223,59 @@ def _value[Value: (int, str, bool)](
     return value
 
 
+def _count(data: dict[str, Any], key: str) -> int | None:
+    rows = data.get(key)
+    if rows is None:
+        return None
+    if not isinstance(rows, list):
+        raise ValueError
+    return len(rows)
+
+
+def _settings(data: dict[str, Any]) -> MqttCommunicatorSettings:
+    # ArmME 5.2.9: ArmMeCommunicatorNotifier.processMessage /Settings.
+    return MqttCommunicatorSettings(
+        send_panel_account_code=_value(data, "SPA", bool, None),
+        send_power_up=_value(data, "SPU", bool, None),
+        send_rf_auto_test=_value(data, "SRA", bool, None),
+        auto_test_timer=_value(data, "ATT", int, None),
+        ac_fail_delay=_value(data, "AFD", int, None),
+        ac_restore_delay=_value(data, "ARD", int, None),
+        low_battery_delay=_value(data, "LBD", int, None),
+        serial_format=_value(data, "SFM", int, None),
+        serial_no_comms_timer=_value(data, "SNC", int, None),
+        contact_no_comms_timer=_value(data, "CNC", int, None),
+        suppress_dial_tone=_value(data, "CSD", bool, None),
+        zone_count=_count(data, "ZNS"),
+        input_count=_count(data, "INP"),
+        output_count=_count(data, "OTS"),
+    )
+
+
+def _diagnostic(
+    topic: ArmMEMqttTopic, data: dict[str, Any]
+) -> ArmMEMqttDiagnostic | None:
+    # Only return locally defined names. Request has no verified payload schema.
+    if topic == "Request":
+        return ArmMEMqttDiagnostic(topic=topic)
+    if topic == "Settings":
+        settings = _settings(data)
+        if all(getattr(settings, f.name) is None for f in fields(settings)):
+            return None
+        return ArmMEMqttDiagnostic(topic=topic, settings=settings)
+    keys = (
+        ("SET", "INF", "NSD")
+        if topic == "Wifi"
+        else ("SET", "RED", "LEA", "DEL", "LAC", "DST", "RST", "CMD")
+    )
+    sections = tuple(key for key in keys if key in data)
+    if not sections or any(not isinstance(data[key], dict) for key in sections):
+        return None
+    # Wifi SET can contain a password; INF has addresses and NSD lists SSIDs.
+    count = _count(data["NSD"], "NTS") if "NSD" in sections else None
+    return ArmMEMqttDiagnostic(topic=topic, sections=sections, network_count=count)
+
+
 def _channels(
     data: dict[str, Any], pattern: str, count: int, old: dict[int, bool]
 ) -> dict[int, bool]:
@@ -263,6 +351,7 @@ class ArmMEFeed:
         *,
         panel: bool,
         include_sim_suffix: bool = False,
+        diagnostic_topics: tuple[ArmMEMqttTopic, ...] = (),
     ) -> None:
         self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
@@ -273,10 +362,27 @@ class ArmMEFeed:
         self.topics: tuple[str, ...] = (f"{root}/Status", f"{root}/Info")
         if panel:
             self.topics += (f"{root}/Panel",)
+        self.diagnostic_topics: dict[str, ArmMEMqttTopic] = {
+            f"{root}/{name}": name for name in diagnostic_topics
+        }
+        self.topics += tuple(self.diagnostic_topics)
+
+    def diagnostic(self, topic: str, payload: bytes) -> ArmMEMqttDiagnostic | None:
+        """Parse only selected passive topics, never merge them into state."""
+        name = self.diagnostic_topics.get(topic)
+        if name is None:
+            return None
+        try:
+            data = json.loads(payload.decode("utf-8"), object_pairs_hook=_object)
+            if isinstance(data, dict):
+                return _diagnostic(name, data)
+        except (ValueError, RecursionError):
+            return None
+        return None
 
     def decode(self, topic: str, payload: bytes) -> ArmMEMqttSnapshot | None:
         """Ignore unrelated, malformed and duplicate messages without losing state."""
-        if topic not in self.topics:
+        if topic not in self.topics or topic in self.diagnostic_topics:
             return None
         old = self._snapshot
         try:

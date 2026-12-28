@@ -112,7 +112,8 @@ The first update of each connection and `ArmMEMqttInitialTimeout` (an
 CONNACK, a matching SUBACK accepting every topic, and the Info request
 being queued by Paho, **not** delivered. `messages_received` counts message
 callbacks; `messages_decoded` counts those producing a usable snapshot.
-`messages_ignored` is the difference, including incomplete, unrecognized or
+`messages_diagnostic` counts delivered diagnostic callbacks.
+`messages_ignored` counts the rest, including incomplete, unrecognized or
 unchanged reports. Retained and pre-request counts can overlap. No topics,
 identifiers, message bodies or credentials are included. Later updates
 have `startup=None`. This changes no timeouts, subscriptions or retries.
@@ -156,6 +157,41 @@ partitions or zones. A missing entry is unknown, not disarmed or inactive.
 Keep reading promptly to service the connection, and do not log login data,
 panel codes, topics or payloads. See the [ArmME MQTT reference](api-reference.md#armme-mqtt)
 for retry and error behavior and what has been tested.
+
+To observe extra messages without opening a panel session, add a short
+synchronous callback. This example subscribes to only two additional topics:
+
+```python
+from pyfskelec.mqtt import ArmMEMqttDiagnostic, ArmMEMqttInitialTimeout
+
+
+def report(message: ArmMEMqttDiagnostic) -> None:
+    print(message.topic, message.sections, message.network_count)
+
+
+with closing(
+    watch_armme_panel(
+        device,
+        email=email,
+        password=password,
+        panel_code=None,
+        on_diagnostic=report,
+        diagnostic_topics=("Wifi", "WTT"),
+    )
+) as updates:
+    try:
+        for update in updates:
+            if update.startup:
+                print(update.startup)
+    except ArmMEMqttInitialTimeout as exc:
+        print(exc.startup)
+```
+
+Omit `diagnostic_topics` with the callback to include all four:
+`Settings`, `Wifi`, `Request` and `WTT`. Without the callback the default
+subscriptions are unchanged. These are passive reports, not alarm events.
+They can arrive even if the first state later times out. See
+[diagnostic fields and limits](api-reference.md#optional-armme-diagnostic-topics).
 
 ## Watch a provisioned MQTT feed
 

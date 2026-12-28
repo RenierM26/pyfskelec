@@ -372,7 +372,7 @@ on early exit or set a `threading.Event` passed as `stop_event`.
 
 ### ArmME MQTT
 
-`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False)`
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False, on_diagnostic=None, diagnostic_topics=None)`
 yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
 discovery. The device must be enabled and `device.is_rest is False`. A missing,
 null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
@@ -387,6 +387,8 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   use the decimal communicator serial without leading zeros, not the HTTP
   device ID. The client subscribes at QoS 0 to the exact `Status` and `Info`
   topics under `Dev/ArmMe/v1/Out/{serial}/`, plus `Panel` in panel mode.
+  The optional diagnostic callback adds only the selected exact topics
+  under the same prefix; it never subscribes to a wildcard or `Command`.
 - **Requests.** After all subscriptions are acknowledged, a panel code
   (string of digits, preserving leading zeros) opens a panel session
   (`CON`) and requests panel status (`PST`). Both modes request communicator
@@ -412,8 +414,10 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   - `info_request_queued` indicates local acceptance by the MQTT client,
     not confirmation from the broker or communicator.
   - `messages_received` counts message callbacks. `messages_decoded` counts
-    callbacks yielding usable snapshots; `messages_ignored` counts the rest,
-    including changes that are insufficient for an initial panel snapshot.
+    callbacks yielding usable snapshots; `messages_diagnostic` counts
+    diagnostic reports delivered to the optional callback.
+    `messages_ignored` counts the rest, including changes that are
+    insufficient for an initial panel snapshot.
   - `messages_retained` and `messages_before_request` count frames marked
     retained and frames seen before the initial requests were queued.
     The same message may be counted in both.
@@ -447,8 +451,8 @@ indicator. The raw
 `ALI=1`, `WIC=true` and `WIS=true` together. A partial or contradictory
 radio report clears that indication to `None`, never to a guessed SIM.
 Unrelated voltage or zone updates do not clear it. This is the last
-observation, not a time-based guarantee. MQTT does not subscribe to Wi-Fi
-settings or request IP addresses.
+observation, not a time-based guarantee. The default subscriptions do
+not include Wi-Fi settings. The watcher never requests IP addresses.
 
 Each delta replaces only the reported rows or fields. Do not assume the
 indices are contiguous. ArmME interprets the second stay bit as sleep on
@@ -459,6 +463,46 @@ This experimental profile follows the ArmME 5.2.9 Android app (build 1524),
 including its connection lifecycle and status decoding. It has been tested
 with synthetic messages and a local TLS WebSocket broker, not with a live
 ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
+
+### Optional ArmME diagnostic topics
+
+Set `on_diagnostic` to a synchronous callback to subscribe to four extra
+topics or use `diagnostic_topics` with the callback to select a nonempty
+tuple of unique names below (case sensitive). No other subscriptions,
+requests or credentials change. A refusal of **any** requested topic
+fails the whole subscription, before publishing a panel code or Info
+request. Select fewer topics explicitly if the broker restricts access.
+
+The callback receives an immutable `ArmMEMqttDiagnostic` per recognized
+live diagnostic message, not a cumulative state. Its `topic` is the
+short label, never the broker path. Only these fields are projected:
+
+- `Settings`: `settings` holds a `MqttCommunicatorSettings` with optional
+  booleans for the panel account-code reporting flag (not the code),
+  power-up, RF auto-test and dial-tone suppression; integers for the
+  auto-test timer, AC fail/restore and low-battery delays, serial format
+  and serial/contact no-comms timers (units not assumed); and counts of
+  zone, input and output rows. Missing values are `None`, not zero.
+- `Wifi`: `sections` identifies the reported `SET`, `INF` and `NSD` objects.
+  `network_count` is the length of a reported `NSD.NTS` list, if present.
+  The SDK does not expose SSIDs, passwords, addresses or individual networks.
+- `Request`: receipt of a JSON object only. It is not proof that a command
+  succeeded or that the panel is online.
+- `WTT`: `sections` identifies the reported `SET`, `RED`, `LEA`, `DEL`,
+  `LAC`, `DST`, `RST` or `CMD` objects. No command contents, device IDs or
+  inferred alarm events. No interpretation of unverified values.
+
+Both ArmME 5.2.9 Android message handlers distinguish these routes.
+This is static client evidence plus synthetic message replay, not proof
+that a particular broker allows these subscriptions or sends messages
+without an explicit request. No active Wi-Fi scan or settings fetch is sent.
+
+Retained, premature and unrelated messages are filtered out. A callback
+can run before the first snapshot or for repeated identical messages.
+It runs on the thread iterating the watcher; keep it short. A callback
+exception stops the stream with a generic `ArmMERequestError`. Diagnostics
+do not count as initial state, panel replies or renewal acknowledgements.
+The initial timeout still applies even if diagnostics arrive.
 
 ### Separately provisioned feed
 
