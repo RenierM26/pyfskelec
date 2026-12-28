@@ -123,7 +123,7 @@ the ArmME MQTT status word always reports the AC bit.
 `PanelStateUpdate.available` describes the poll, not the presence of a
 specific partition.
 
-- `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None)` returns a `PanelSnapshot`:
+- `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None, include_zone_assignments=False)` returns a `PanelSnapshot`:
   `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
   ordered tuple of `zones` for that partition, and `communicator` status.
   Like the async client, it exposes `signal_sim1` and `signal_sim2` from
@@ -177,7 +177,7 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None)` with a string
+- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None, include_zone_assignments=False)` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads partition status and the selected partition's zones, optionally reads
   communicator status, then confirms the close. The returned
@@ -207,6 +207,36 @@ each request, not the whole poll. There is no background task or timer.
   during an active session. Do not retry Close. Only replace the client
   after confirming the session has ended; persist any outstanding guard
   across automatic reloads. The SDK tracks it only on the current client.
+
+## Zone membership
+
+Both HTTPS clients can request the selected partition's assignments with
+`read_snapshot(device, panel_code, partition=7, capability=capability, include_zone_assignments=True)`.
+Use current discovery data for the enabled HTTPS device and its account
+scope. With `ZonePartitionStatus` advertised, the SDK checks the partition
+before Open and makes at most one extra GET inside the snapshot session.
+It does not open another session, request metadata, change a bypass or
+retry the assignment. Nothing extra is sent by default.
+
+`snapshot.zone_assignments` is a `ZoneAssignments` or `None`. Its
+`partition` and `zone_count` describe the requested partition and the
+advertised zone range. `included` and `excluded` are immutable sets of
+explicit zone numbers. `contains(number)` returns:
+
+- `True` for an explicit member, `False` for an explicit exclusion.
+- `None` if a sparse reply omitted this number.
+- `False` for every valid number on an explicit empty-partition marker
+  (the single `Zone: -1` row, with both sets empty).
+
+Numbers outside 1 through `zone_count` raise `ValueError`. Never compact
+`snapshot.zones`: status for zone 64 remains at index 63 regardless of
+membership. A zone can belong to multiple partitions.
+
+An unrequested, unsupported or unavailable lookup leaves the field
+`None`, as do bare empty lists, invalid flags, duplicates, conflicting
+targets and invalid numbers. Do not treat this as an empty partition.
+Normal status is still returned. Authentication rejection (HTTP 401),
+cancellation and unconfirmed Close are not optional failures.
 
 ## Snapshot health
 
