@@ -119,6 +119,14 @@ A `PanelSessionError` takes precedence over a command result: suspend access
 as described above. These examples describe SDK usage; they do not change
 the installed integration.
 
+The single-status Stay 1 route is **off by default**. Only pass
+`allow_single_stay=True` for an explicit user action when your integration
+policy permits Stay 1; enforce read-only and any action restrictions at
+the service boundary, not just in the UI. Check the
+[required flags and confirmation rules](api-reference.md#opt-in-stay-1-with-single-partition-status).
+Use the actual partition number, not an index in the empty bulk tuple.
+Treat an unconfirmed result as unknown; never resend a command to check it.
+
 ## Existing synchronous integrations
 
 - `ArmMEClient` uses synchronous HTTP. Run its calls off Home Assistant's

@@ -30,6 +30,7 @@ from pyfskelec import (
     PartitionAccess,
     PartitionStatus,
     ZoneStatus,
+    _controls,
     async_client,
     client,
 )
@@ -103,7 +104,7 @@ class _Panel:
         self.paths.append(request.path)
         if name != "Token":
             assert request.headers["Authorization"] == "Bearer fixture"
-            if name in (_CAPS, _READ, "ZoneStatus", "ComStatus"):
+            if name in (_CAPS, _READ, "PartitionStatus", "ZoneStatus", "ComStatus"):
                 assert request.method == "GET"
             else:
                 assert request.method == "POST"
@@ -878,3 +879,340 @@ async def test_failed_partition_row_cannot_be_disarmed(
         with pytest.raises(ArmMERequestError, match="Partition status not confirmed"):
             await panel.invoke("read_snapshot")
         assert panel.calls == ["Open", _READ, "Close"]
+
+
+_SINGLE = "PartitionStatus"
+_SINGLE_CAP = {
+    **_CAP,
+    "PartitionStatus": True,
+    "PartitionAllStatus": False,
+    "StayArms": 1,
+    "SleepArm": False,
+    "StatusDelay": 4,
+}
+_READY = {
+    "Partition": 2,
+    "AwayArmed": False,
+    "StayArmed1": False,
+    "Alarmed": False,
+    "NotReadyStatus": False,
+    "ExitDelay": False,
+    "ArmFail": False,
+    "ResetRequired": False,
+}
+_STAY = {**_READY, "StayArmed1": True}
+_EXITING = {**_STAY, "ExitDelay": True}
+
+
+def _single_stay(panel: _Panel, *reports: object) -> None:
+    panel.replies[_CAPS] = [_SINGLE_CAP]
+    panel.replies[_SINGLE] = list(reports)
+
+
+@_BOTH
+@_run
+async def test_single_stay_verified(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """One POST to partition 2; read beyond the ordinary two-second window."""
+    monkeypatch.setattr(_controls, "_EXIT_SECONDS", 0.001)
+    monkeypatch.setattr(_controls, "_PENDING_SECONDS", 0.001)
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, _READY, _READY, _EXITING, _EXITING, _STAY)
+        result = await panel.invoke(mode="stay", allow_single_stay=True)
+        assert result == PartitionStatus.from_json(_STAY)
+        assert panel.calls == [
+            _CAPS,
+            "Open",
+            _SINGLE,
+            "StayArm",
+            *([_SINGLE] * 4),
+            "Close",
+        ]
+        sid = panel.paths[2].split("/")[-1]
+        UUID(sid)
+        path = f"/api/AlarmSystem/PartitionStatus/7/42/{_CODE}/2/{DEFAULT_CLIENT_ID}/0/{sid}"
+        assert panel.paths.count(path) == 5
+        assert panel.writes == [
+            {
+                "DeviceId": 42,
+                "DeviceTypeId": 7,
+                "PanelCode": _CODE,
+                "Partition": 2,
+                "SessionId": sid,
+                "MobileClientId": DEFAULT_CLIENT_ID,
+                "Rep": 0,
+                "StayId": 1,
+            }
+        ]
+
+
+def test_single_stay_cadence() -> None:
+    """Only a validated exit delay changes the next wait, with a hard read limit."""
+    command = _controls.PartitionCommand(2, "stay", allow_single_stay=True)
+    cap = client.DeviceCapability.from_json(_SINGLE_CAP)
+    checks = _controls.Verification(command, cap)
+    delays = checks.delays(_controls.READ_DELAYS)
+    assert next(delays) == 0
+    for report, wait in ((_READY, 1), (_EXITING, 5), (_EXITING, 5), (_READY, 1)):
+        assert checks.observe(report) is None
+        assert next(delays) == wait
+    assert list(delays) == []
+
+
+@_BOTH
+@_run
+async def test_single_stay_already_armed(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """A validated matching object requires no command even without a number."""
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(
+            panel, {key: value for key, value in _STAY.items() if key != "Partition"}
+        )
+        result = await panel.invoke(mode="stay", allow_single_stay=True)
+        assert result.alarm_state == AlarmState.ARMED_STAY
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "Close"]
+        assert not panel.writes
+
+
+@_BOTH
+@_run
+async def test_single_stay_scope(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """No inferred Stay permission, automatic fallback or other single-route actions."""
+    async with _server(monkeypatch, transport) as panel:
+        for mode, profile, opt in (
+            ("away", 1, True),
+            ("disarm", 1, True),
+            ("sleep", 1, True),
+            ("stay", 2, True),
+            ("stay", 1, 1),
+        ):
+            with pytest.raises(ValueError):
+                await panel.invoke(mode=mode, stay_id=profile, allow_single_stay=opt)
+        denied = replace(_DEVICE, partition_access=[PartitionAccess(1, 1)])
+        with pytest.raises(CommandRejectedError):
+            await panel.invoke(mode="stay", device=denied, allow_single_stay=True)
+        assert not panel.calls
+        for mode in ("stay", "disarm", "sleep", "away"):
+            _single_stay(panel)
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(mode=mode)
+        caps = [
+            {k: v for k, v in _SINGLE_CAP.items() if k != "StayArm"},
+            {**_SINGLE_CAP, "StayArm": False},
+            {**_SINGLE_CAP, "StayArms": 0},
+            {**_SINGLE_CAP, "PartitionStatus": False},
+            {**_SINGLE_CAP, "Partitions": 1},
+            {**_SINGLE_CAP, "DeviceTypeId": 4},
+            {**_SINGLE_CAP, "RestApi": False},
+            {**_SINGLE_CAP, "HasPanel": False},
+        ]
+        for cap in caps:
+            panel.replies[_CAPS] = [cap]
+            with pytest.raises(CommandRejectedError):
+                await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [_CAPS] * (4 + len(caps))
+        assert not panel.writes
+
+
+@_BOTH
+@_run
+async def test_single_stay_prefers_bulk(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """Opt-in never probes the single route after a failed bulk read."""
+    async with _server(monkeypatch, transport) as panel:
+        panel.replies[_CAPS] = [{**_CAP, "PartitionStatus": True}]
+        panel.replies[_READ] = [web.Response(status=404)]
+        with pytest.raises(ArmMERequestError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [_CAPS, "Open", _READ, "Close"]
+        assert not panel.writes
+
+
+_BAD_SINGLE: list[object] = [
+    [_READY],
+    {},
+    {**_READY, "Partition": 1},
+    {**_READY, "Partition": True},
+    {**_READY, "Succeeded": False},
+    {**_READY, "Succeeded": 1},
+    {**_READY, "StayArmed1": "false"},
+    {**_READY, "NotReadyStatus": True},
+    {**_READY, "AwayArmed": True},
+    {**_READY, "ExitDelay": True},
+    {**_READY, "ArmFail": True},
+    {**_READY, "ResetRequired": True},
+    {**_READY, "Alarmed": True},
+    {**_READY, "PanicAlarmed": True},
+    {**_READY, "StayArmed2": True},
+    {**_READY, "SleepArmed": True},
+    {**_STAY, "AwayArmed": True},
+    {**_STAY, "StayArmed2": True},
+    {**_STAY, "StayArmed3": False, "StayArmed1": False},
+    *(
+        {k: v for k, v in _READY.items() if k != key}
+        for key in _READY
+        if key != "Partition"
+    ),
+]
+
+
+@_BOTH
+@pytest.mark.parametrize("report", _BAD_SINGLE)
+@_run
+async def test_single_stay_unsafe_preflight(
+    monkeypatch: pytest.MonkeyPatch, transport: str, report: object
+) -> None:
+    """Never send Stay on a mismatched, incomplete or unsafe preflight."""
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, report)
+        with pytest.raises(ArmMERequestError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert not panel.writes
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "Close"]
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    "report",
+    [
+        {**_STAY, "Alarmed": True},
+        {**_STAY, "ArmFail": True},
+        {**_STAY, "ResetRequired": True},
+        {**_STAY, "NotReadyStatus": None},
+        {**_STAY, "ExitDelay": None},
+        {**_STAY, "Partition": 1},
+        {**_STAY, "StayArmed2": True},
+        {**_STAY, "AwayArmed": True},
+        {**_STAY, "Succeeded": False},
+        {"Succeeded": True},
+        [_STAY],
+    ],
+)
+@_run
+async def test_single_stay_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, transport: str, report: object
+) -> None:
+    """A bad read-back stops verification even if a later row might match."""
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, _READY, report, _STAY)
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "StayArm", _SINGLE, "Close"]
+        assert len(panel.writes) == 1
+
+
+@_BOTH
+@_run
+async def test_single_stay_pending_limit(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """A Stay flag during exit delay is not success, even after repeated reads."""
+    monkeypatch.setattr(_controls, "_EXIT_SECONDS", 0.001)
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, _READY, *([_EXITING] * 5), _STAY)
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [
+            _CAPS,
+            "Open",
+            _SINGLE,
+            "StayArm",
+            *([_SINGLE] * 5),
+            "Close",
+        ]
+        assert len(panel.writes) == 1
+
+
+@_BOTH
+@pytest.mark.parametrize("failure", ["preflight", "command", "readback"])
+@_run
+async def test_single_stay_no_replay(
+    monkeypatch: pytest.MonkeyPatch, transport: str, failure: str
+) -> None:
+    """Do not repeat a code-bearing request on a rejected credential."""
+    async with _server(monkeypatch, transport) as panel:
+        denied = web.Response(status=401, text=_CODE)
+        _single_stay(
+            panel,
+            denied if failure == "preflight" else _READY,
+            denied if failure == "readback" else _STAY,
+        )
+        if failure == "command":
+            panel.replies["StayArm"] = [denied]
+        with pytest.raises((ArmMERequestError, ArmMEAuthError)) as err:
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert _CODE not in "".join(traceback.format_exception(err.value))
+        if failure == "readback":
+            assert isinstance(err.value, CommandUnconfirmedError)
+        assert "Token" not in panel.calls
+        assert panel.calls.count(_SINGLE) == (2 if failure == "readback" else 1)
+        assert len(panel.writes) == (0 if failure == "preflight" else 1)
+        assert panel.calls[-1] == "Close"
+
+
+@_BOTH
+@_run
+async def test_single_stay_close_guard(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """A confirmed observation never overrides an uncertain Close."""
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, _READY, _STAY)
+        panel.replies["Close"] = [{"Succeeded": False}]
+        with pytest.raises(PanelSessionError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        with pytest.raises(PanelSessionError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "StayArm", _SINGLE, "Close"]
+
+
+@_run
+async def test_single_stay_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let an in-flight write settle before Close, then propagate cancellation."""
+    async with _server(monkeypatch, "async") as panel, asyncio.timeout(5):
+        _single_stay(panel, _READY, _STAY)
+        panel.block = "StayArm"
+        task = asyncio.create_task(panel.invoke(mode="stay", allow_single_stay=True))
+        await panel.started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert "Close" not in panel.calls
+        panel.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "StayArm", "Close"]
+
+
+@_BOTH
+@_run
+async def test_single_requires_other_modes(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """Stay 1 does not relax visibility of other supported profiles or sleep."""
+    async with _server(monkeypatch, transport) as panel:
+        for changes in ({"StayArms": 2}, {"SleepArm": True}):
+            panel.replies[_CAPS] = [{**_SINGLE_CAP, **changes}]
+            panel.replies[_SINGLE] = [_READY]
+            with pytest.raises(ArmMERequestError):
+                await panel.invoke(mode="stay", allow_single_stay=True)
+        assert not panel.writes
+        assert panel.calls.count("Close") == 2
+
+
+@_BOTH
+@_run
+async def test_single_unreadable_confirmation(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """An unreadable JSON response after a write is an uncertain outcome."""
+    async with _server(monkeypatch, transport) as panel:
+        _single_stay(panel, _READY, web.Response(text="[" * 2000 + "]" * 2000))
+        with pytest.raises(CommandUnconfirmedError):
+            await panel.invoke(mode="stay", allow_single_stay=True)
+        assert panel.calls == [_CAPS, "Open", _SINGLE, "StayArm", _SINGLE, "Close"]

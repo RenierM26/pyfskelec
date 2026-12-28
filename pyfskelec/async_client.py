@@ -17,6 +17,7 @@ from ._controls import (
     READ_DELAYS,
     PartitionCommand,
     PartitionMode,
+    Verification,
     ZoneCommand,
     check_acknowledgement,
     check_capability,
@@ -304,7 +305,9 @@ class AsyncArmMEClient:
         if monotonic() >= self._expiry and self._token.refresh_token:
             await self._refresh()
 
-    async def _get(self, path: str, *, optional: bool = False) -> object:
+    async def _get(
+        self, path: str, *, optional: bool = False, retry_on_401: bool = True
+    ) -> object:
         # Only idempotent reads may be retried. Never replay a panel open or close.
         for attempt in range(2):
             if attempt:
@@ -314,7 +317,7 @@ class AsyncArmMEClient:
                 status, data = await self._send("GET", path)
                 if status == 200:
                     return data
-                if status != 401:
+                if status != 401 or not retry_on_401:
                     raise ArmMERequestError(
                         f"ArmME status request failed: HTTP {status}"
                     )
@@ -483,10 +486,15 @@ class AsyncArmMEClient:
         mode: PartitionMode,
         partition: int = 1,
         stay_id: int = 1,
+        allow_single_stay: bool = False,
     ) -> PartitionStatus:
-        """Set away, stay, sleep or disarm and return the confirmed partition state."""
+        """Verify a mode change; opt in separately to single-status Stay 1."""
         result = await self._control(
-            device, panel_code, PartitionCommand(partition, mode, stay_id)
+            device,
+            panel_code,
+            PartitionCommand(
+                partition, mode, stay_id, allow_single_stay=allow_single_stay
+            ),
         )
         assert isinstance(result, PartitionStatus)
         return result
@@ -532,8 +540,14 @@ class AsyncArmMEClient:
             check_capability(command, device, cap)
             async with self._panel(device, code):
                 sid = new_session_id()
-                path = status_path(command, device, code, DEFAULT_CLIENT_ID, sid)
-                current = command.observe(await self._get(path), cap, before_write=True)
+                verification = Verification(command, cap)
+                path = status_path(
+                    command, device, code, DEFAULT_CLIENT_ID, sid, capability=cap
+                )
+                current = verification.observe(
+                    await self._get(path, retry_on_401=not verification.single),
+                    before_write=True,
+                )
                 if current is not None:
                     return current
                 payload = command_payload(command, device, code, DEFAULT_CLIENT_ID, sid)
@@ -541,11 +555,13 @@ class AsyncArmMEClient:
                 await _settle(
                     asyncio.create_task(self._send_command(command.endpoint, payload))
                 )
-                for delay in READ_DELAYS:
+                for delay in verification.delays(READ_DELAYS):
                     if delay:
                         await asyncio.sleep(delay)
                     try:
-                        state = command.observe(await self._get(path), cap)
+                        state = verification.observe(
+                            await self._get(path, retry_on_401=not verification.single)
+                        )
                     except ArmMERequestError:
                         break
                     if state is not None:

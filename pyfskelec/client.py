@@ -31,6 +31,7 @@ from ._controls import (
     READ_DELAYS,
     PartitionCommand,
     PartitionMode,
+    Verification,
     ZoneCommand,
     check_acknowledgement,
     check_capability,
@@ -366,7 +367,7 @@ class ArmMEClient:
     def _decode_json(response: requests.Response, path: str) -> Any:
         try:
             return response.json()
-        except requests.exceptions.JSONDecodeError:
+        except (ValueError, RecursionError):
             endpoint = _panel_endpoint(path)
             if endpoint is None:
                 raise
@@ -989,10 +990,15 @@ class ArmMEClient:
         mode: PartitionMode,
         partition: int = 1,
         stay_id: int = 1,
+        allow_single_stay: bool = False,
     ) -> PartitionStatus:
-        """Set away, stay, sleep or disarm and return the confirmed partition state."""
+        """Verify a mode change; opt in separately to single-status Stay 1."""
         result = self._control(
-            device, panel_code, PartitionCommand(partition, mode, stay_id)
+            device,
+            panel_code,
+            PartitionCommand(
+                partition, mode, stay_id, allow_single_stay=allow_single_stay
+            ),
         )
         assert isinstance(result, PartitionStatus)
         return result
@@ -1038,17 +1044,25 @@ class ArmMEClient:
             check_capability(command, device, cap)
             sid, _ = self.start_session(device, code)
             with self._closing_session(device.device_id):
-                path = status_path(command, device, code, self.client_id, sid)
-                current = command.observe(self.get_json(path), cap, before_write=True)
+                verification = Verification(command, cap)
+                path = status_path(
+                    command, device, code, self.client_id, sid, capability=cap
+                )
+                current = verification.observe(
+                    self.get_json(path, retry_on_401=not verification.single),
+                    before_write=True,
+                )
                 if current is not None:
                     return current
                 payload = command_payload(command, device, code, self.client_id, sid)
                 check_acknowledgement(self._verified_post(command.endpoint, payload))
-                for delay in READ_DELAYS:
+                for delay in verification.delays(READ_DELAYS):
                     if delay:
                         time.sleep(delay)
                     try:
-                        state = command.observe(self.get_json(path), cap)
+                        state = verification.observe(
+                            self.get_json(path, retry_on_401=not verification.single)
+                        )
                     except ArmMERequestError:
                         break
                     if state is not None:

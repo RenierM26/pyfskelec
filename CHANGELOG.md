@@ -16,6 +16,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
   timeout. Check acknowledgement flags and message counts without exposing
   topics, payloads or credentials. Existing request error handlers still work.
 
+- Opt in to verified Stay profile 1 where the panel advertises Stay and
+  single-partition status without bulk status. Require a ready observation,
+  send at most one command and distinguish exit delay from confirmed Stay.
+
 ## [0.3.8](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.8) — 2026-12-28
 
 - Support HTTPS snapshots and watching for devices advertising
