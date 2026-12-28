@@ -94,6 +94,8 @@ transitions between samples can be missed. See the
 Use this experimental watcher **only** for an enabled device that discovery
 explicitly reports as `IsRest: false`. Use [HTTPS polling](#watch-for-state-changes)
 for REST devices. Installing the extra does not enable MQTT on a panel.
+To listen for optional events **alongside** HTTPS instead of using MQTT as
+the source of state, see the [event listener](api-reference.md#event-listener-alongside-https).
 
 From the source checkout:
 

@@ -581,6 +581,32 @@ including its connection lifecycle and status decoding. It has been tested
 with synthetic messages and a local TLS WebSocket broker, not with a live
 ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
 
+### Event listener alongside HTTPS
+
+`watch_armme_events(device, *, email, password, panel_code, on_subscribed, timeout=15, stop_event=None, on_diagnostic=None, diagnostic_topics=None)`
+uses the same secure broker, exact topics and read-only requests as above
+for a **separately authorized** connection alongside HTTPS. It accepts only
+an enabled HTTPS device explicitly marked `IsRest=true`. Check
+`armme_mqtt_serial(device, alongside_https=True)` and verify the canonical
+serial is unique in the authenticated account. Keep the original device
+and HTTPS state source; do not change the advertised route.
+
+- `on_subscribed(startup)` runs once on the reader thread after every topic
+  was accepted and the initial requests were queued. It signals subscription,
+  **not** state, delivery, panel access or PIN acceptance. Keep callbacks short.
+- There is **no deadline for a first event** after that point. The normal
+  connection and subscription deadlines still apply. A silent connection
+  yields nothing. Set `stop_event` to interrupt a blocked reader. Recheck
+  access independently of traffic and filter events to permitted targets.
+- Iteration yields `ArmMEMqttUpdate` for changes, including communicator
+  reports before any panel data. A disconnect after subscription yields
+  one unavailable update, even if no state arrived. There is no reconnect.
+- Use `panel_code=None` for communicator events without a PIN. Supplying a
+  code separately opens a panel session. Until a panel response arrives the
+  initial PIN is never repeated. After confirmation, renewals still require
+  a timely reply or the reader stops. A radio report or passive diagnostic
+  cannot authorize a renewal.
+
 ### Optional ArmME diagnostic topics
 
 Set `on_diagnostic` to a synchronous callback to subscribe to four extra

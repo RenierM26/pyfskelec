@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Add `watch_armme_events` for a separate, opt-in MQTT listener on an HTTPS
+  device. It can receive late events without a first-state deadline after
+  subscription. Normal MQTT state monitoring still requires initial state.
+
 ## [0.3.11](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.11) — 2026-12-28
 
 - Let async verified controls refresh target metadata and apply a caller's

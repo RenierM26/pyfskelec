@@ -72,7 +72,7 @@ For operations that send a panel code, the client reports HTTP errors by endpoin
 ## Documentation
 
 - [Getting started](https://github.com/RenierM26/pyfskelec/blob/main/docs/getting-started.md): discover devices and read a panel snapshot.
-- [ArmME MQTT monitoring](https://github.com/RenierM26/pyfskelec/blob/main/docs/getting-started.md#watch-an-armme-mqtt-panel): optional live status for eligible non-REST devices.
+- [ArmME MQTT monitoring](https://github.com/RenierM26/pyfskelec/blob/main/docs/getting-started.md#watch-an-armme-mqtt-panel): optional live status for eligible non-REST devices and a separate [event listener alongside HTTPS](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md#event-listener-alongside-https).
 - [API reference](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md): typed models, session management, and status reads.
 - [Verified HTTPS controls](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md#verified-https-controls): confirm away, stay, sleep, disarm and zone bypass with fresh status on either client.
 - [Changelog](https://github.com/RenierM26/pyfskelec/blob/main/CHANGELOG.md): released and unreleased changes.

@@ -53,6 +53,7 @@ __all__ = [
     "MqttPartitionStatus",
     "MqttZoneStatus",
     "armme_mqtt_serial",
+    "watch_armme_events",
     "watch_armme_panel",
     "watch_mqtt_panel",
 ]
@@ -98,6 +99,26 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
     error: str | None = None
     latest: State | None = None
     startup: ArmMEMqttStartup | None = None
+    listening: bool = False
+
+    def service(self, client: mqtt.Client, timeout: float, *, has_state: bool) -> None:
+        """Run ArmME startup and renewals only after the entire SUBACK."""
+        if self.session is not None:
+            self.session.service(client, timeout, has_state=has_state)
+            # The Info request has been queued locally, not acknowledged.
+            report = self.startup
+            if report is not None and not report.info_request_queued:
+                self.startup = replace(report, info_request_queued=True)
+                # An event stream is live once every subscription was accepted
+                # and the initial requests were queued. No synthetic snapshot.
+                if (notify := self.session.on_subscribed) is not None:
+                    try:
+                        notify(self.startup)
+                    except Exception:
+                        raise ArmMERequestError(
+                            "MQTT subscription callback failed"
+                        ) from None
+                    self.listening = True
 
     def connected(
         self,
@@ -256,7 +277,7 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
     previous: State | None = None
     while not stop.is_set():
         wait = _LOOP_INTERVAL
-        if previous is None:
+        if previous is None and not subscription.listening:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 if subscription.startup is not None:
@@ -269,7 +290,7 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
         if subscription.error is not None:
             raise ArmMERequestError(subscription.error)
         if not connected:
-            if previous is None:
+            if previous is None and not subscription.listening:
                 raise ArmMERequestError(
                     "MQTT disconnected before the initial panel state"
                 )
@@ -279,14 +300,7 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             break
         if not subscription.ready:
             continue
-        if subscription.session is not None:
-            subscription.session.service(
-                client, timeout, has_state=previous is not None
-            )
-            # The Info request has been queued locally, not acknowledged.
-            report = subscription.startup
-            if report is not None and not report.info_request_queued:
-                subscription.startup = replace(report, info_request_queued=True)
+        subscription.service(client, timeout, has_state=previous is not None)
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
             previous = deepcopy(snapshot)
@@ -373,10 +387,14 @@ def watch_mqtt_panel(
             yield PanelStateUpdate(snapshot)
 
 
-def armme_mqtt_serial(device: DeviceSummary) -> str | None:
-    """Return the canonical topic serial for an eligible discovery result."""
+def armme_mqtt_serial(
+    device: DeviceSummary, *, alongside_https: bool = False
+) -> str | None:
+    """Check the advertised route and serial for state or separate HTTPS events."""
     if (
-        device.is_rest is not False
+        type(alongside_https) is not bool
+        or device.is_rest is not alongside_https
+        or (alongside_https and not device.https_eligible)
         or device.enabled is not True
         or type(device.device_id) is not int
         or device.device_id < 1
@@ -390,10 +408,14 @@ def armme_mqtt_serial(device: DeviceSummary) -> str | None:
 
 
 def _armme_broker(
-    device: DeviceSummary, email: str, password: str
+    device: DeviceSummary, email: str, password: str, *, alongside_https: bool
 ) -> tuple[str, MqttBroker]:
-    serial = armme_mqtt_serial(device)
+    serial = armme_mqtt_serial(device, alongside_https=alongside_https)
     if serial is None:
+        if alongside_https:
+            raise ValueError(
+                "ArmME events require an enabled HTTPS device with a valid decimal serial"
+            )
         raise ValueError(
             "ArmME MQTT requires an enabled device with IsRest=false, a positive "
             "device ID and a valid decimal communicator serial"
@@ -433,6 +455,9 @@ class _ArmMESession:
     on_diagnostic: Callable[[ArmMEMqttDiagnostic], None] | None = field(
         default=None, repr=False
     )
+    on_subscribed: Callable[[ArmMEMqttStartup], None] | None = field(
+        default=None, repr=False
+    )
     started: bool = False
     last_open: float = 0.0
     replies_at_open: int = 0
@@ -453,7 +478,14 @@ class _ArmMESession:
             self.started = True
             return
 
-        if self.panel_code is None or not has_state:
+        if self.panel_code is None:
+            return
+        if self.on_subscribed is not None:
+            # In event mode a radio update isn't evidence of a panel session.
+            # Stay subscribed, but never repeat an unanswered initial PIN.
+            if not self.feed.panel_replies:
+                return
+        elif not has_state:
             return
         elapsed = monotonic() - self.last_open
         if self.feed.panel_replies == self.replies_at_open:
@@ -508,6 +540,69 @@ def watch_armme_panel(
     stop is requested during cleanup. A healthy stop ends silently. Opt in
     to reconnect after a delay; failed startup and refusals are never retried.
     """
+    yield from _watch_armme(
+        device.device_id,
+        _armme_broker(device, email, password, alongside_https=False),
+        panel_code=panel_code,
+        timeout=timeout,
+        reconnect_delay=reconnect_delay,
+        stop_event=stop_event,
+        include_sim_suffix=include_sim_suffix,
+        on_diagnostic=on_diagnostic,
+        diagnostic_topics=diagnostic_topics,
+        on_subscribed=None,
+    )
+
+
+def watch_armme_events(
+    device: DeviceSummary,
+    *,
+    email: str,
+    password: str,
+    panel_code: str | None,
+    on_subscribed: Callable[[ArmMEMqttStartup], None],
+    timeout: float = 15.0,
+    stop_event: Event | None = None,
+    on_diagnostic: Callable[[ArmMEMqttDiagnostic], None] | None = None,
+    diagnostic_topics: tuple[ArmMEMqttTopic, ...] | None = None,
+) -> Generator[ArmMEMqttUpdate]:
+    """Opt into a separate event subscription for a verified HTTPS device.
+
+    After SUBACK and request queuing, on_subscribed runs once on the reader
+    thread. This signals broker acceptance, NOT usable state or PIN success.
+    No initial state is required; timeout still bounds connection setup and
+    panel renewal replies. Pass None for panel_code to avoid panel requests.
+    A silent initial PIN is never repeated. There is no automatic reconnect.
+    """
+    if not callable(on_subscribed):
+        raise ValueError("ArmME events require an on_subscribed callback")
+    yield from _watch_armme(
+        device.device_id,
+        _armme_broker(device, email, password, alongside_https=True),
+        panel_code=panel_code,
+        timeout=timeout,
+        reconnect_delay=None,
+        stop_event=stop_event,
+        include_sim_suffix=False,
+        on_diagnostic=on_diagnostic,
+        diagnostic_topics=diagnostic_topics,
+        on_subscribed=on_subscribed,
+    )
+
+
+def _watch_armme(
+    device_id: int,
+    connection: tuple[str, MqttBroker],
+    *,
+    panel_code: str | None,
+    timeout: float,
+    reconnect_delay: float | None,
+    stop_event: Event | None,
+    include_sim_suffix: bool,
+    on_diagnostic: Callable[[ArmMEMqttDiagnostic], None] | None,
+    diagnostic_topics: tuple[ArmMEMqttTopic, ...] | None,
+    on_subscribed: Callable[[ArmMEMqttStartup], None] | None,
+) -> Generator[ArmMEMqttUpdate]:
     if type(include_sim_suffix) is not bool:
         raise ValueError("include_sim_suffix must be a boolean")
     if on_diagnostic is None and diagnostic_topics is not None:
@@ -518,7 +613,7 @@ def watch_armme_panel(
             raise ValueError("on_diagnostic must be callable")
         selected = DIAGNOSTIC_TOPICS if diagnostic_topics is None else diagnostic_topics
         _validate_diagnostic_topics(selected)
-    serial, broker = _armme_broker(device, email, password)
+    serial, broker = connection
     if panel_code is not None and not (
         isinstance(panel_code, str) and panel_code.isascii() and panel_code.isdecimal()
     ):
@@ -529,13 +624,14 @@ def watch_armme_panel(
     stop = stop_event if stop_event is not None else Event()
     while not stop.is_set():
         feed = ArmMEFeed(
-            device.device_id,
+            device_id,
             serial,
             panel=panel_code is not None,
+            wait_for_panel=on_subscribed is None,
             include_sim_suffix=include_sim_suffix,
             diagnostic_topics=selected,
         )
-        session = _ArmMESession(feed, panel_code, on_diagnostic)
+        session = _ArmMESession(feed, panel_code, on_diagnostic, on_subscribed)
         subscription = _Subscription(
             feed.topics, feed.decode, qos=0, session=session, startup=ArmMEMqttStartup()
         )

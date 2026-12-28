@@ -350,13 +350,14 @@ class ArmMEFeed:
         serial: str,
         *,
         panel: bool,
+        wait_for_panel: bool = True,
         include_sim_suffix: bool = False,
         diagnostic_topics: tuple[ArmMEMqttTopic, ...] = (),
     ) -> None:
         self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
         self.panel_replies = 0
-        self._panel = panel
+        self._wait_for_panel = panel and wait_for_panel
         self.request_topic = f"Dev/ArmMe/v1/In/{serial}"
         root = f"Dev/ArmMe/v1/Out/{serial}"
         self.topics: tuple[str, ...] = (f"{root}/Status", f"{root}/Info")
@@ -423,6 +424,6 @@ class ArmMEFeed:
         if new == old:
             return None
         self._snapshot = new
-        if self._panel and not (new.partitions or new.zones):
+        if self._wait_for_panel and not (new.partitions or new.zones):
             return None
         return new
