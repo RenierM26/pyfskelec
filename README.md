@@ -99,3 +99,57 @@ vulnerabilities privately using the
 ## License
 
 GPL-3.0 — see [LICENSE](https://github.com/RenierM26/pyfskelec/blob/main/LICENSE).
+
+## Discover an HTTPS panel
+
+Use metadata for the **same verified device**. No panel code is needed to list
+assigned partitions, zone slots or named profiles:
+
+```python
+from pyfskelec import panel_inventory
+
+catalog = panel_inventory(device, capability, names)
+for profile in catalog.profiles:
+    print(profile.number, profile.name)
+```
+
+Counts describe capacity, not state. The helper rejects inconsistent HTTPS
+metadata and unbounded counts (over 64 partitions, 4096 zones or 64 Stay
+profiles). It does not fetch labels, infer access from names or create modes
+from the presence of a status flag. Treat names and grants as private.
+
+For native async monitoring, opt in to a single guarded Open/Close pair:
+
+```python
+batch = await client.read_panel(
+    device,
+    panel_code,
+    capability=capability,
+    partition=primary,
+    include_zone_assignments=True,
+)
+for number, row in batch.primary.partition_statuses.items():
+    for profile in catalog.profiles:
+        active = profile.active(row)  # True, False or None if not reported
+```
+
+Refresh account scope and capabilities periodically. The primary must be in
+scope. The batch reads bulk status once if advertised, otherwise individual
+status by assigned number, primary first. It does not probe another route.
+The batch snapshot deliberately leaves the positional `partitions` tuple
+empty; use `partition_statuses` (original numbers) and `selected_partition`.
+Missing secondary reads do not reuse a previous observation. Zone status
+remains scoped: `primary.zones`, `extra_zones`, optional `assignments` and
+`identified_zones` (explicit ZoneId values only). Never substitute selector
+1 or deduplicate by equal readings. Skip membership between discovery
+checks if caching it for an unchanged scope. Do not retry a refused Open
+or unconfirmed Close. Existing `read_snapshot` behavior is unchanged.
+
+Both verified clients accept `allow_single_arm=True` on
+`set_partition_mode` to allow advertised Away, Sleep and numbered Stay
+on individual-status panels. Preflight and read-back must explicitly
+confirm readiness and the requested mode for the addressed partition.
+Disarm and bypass are not enabled by this opt-in. The narrower
+`allow_single_stay=True` remains Stay 1 only. Both default off.
+Hardware support for batched reads and these additional single-status
+commands must be confirmed for each panel; tests are loopback only.

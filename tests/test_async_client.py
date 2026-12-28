@@ -21,9 +21,12 @@ from pyfskelec import (
     ArmMEAuthError,
     ArmMERequestError,
     DeviceCapability,
+    DeviceConfigNames,
     DeviceSummary,
     PanelOpenNotSentError,
+    PartitionStatus,
     async_client,
+    panel_inventory,
 )
 from pyfskelec.async_client import AsyncArmMEClient, PanelSessionError
 from pyfskelec.const import DEFAULT_APP_VERSION, DEFAULT_CLIENT_ID
@@ -1509,3 +1512,153 @@ async def test_no_status_route_fallback(
         with pytest.raises(ArmMERequestError):
             await client.read_snapshot(_DEVICE, _CODE, capability=cap)
         assert cloud.calls == ["Token", "Open", route, "Close"]
+
+
+def _inventory_cap(*, bulk: bool = True) -> DeviceCapability:
+    return DeviceCapability.from_json(
+        {
+            "DeviceTypeId": 7,
+            "Partitions": 8,
+            "Zones": 64,
+            "StayArms": 3,
+            "StayArm": True,
+            "PartitionAllStatus": bulk,
+            "PartitionStatus": True,
+            "ZoneStatus": True,
+            "ZonePartitionStatus": True,
+        }
+    )
+
+
+_SCOPED = DeviceSummary.from_json(
+    {**_DEVICE_ROW, "PartitionAccess": [{"Partition": 2}, {"Partition": 7}]}
+)
+
+
+def test_access_inventory() -> None:
+    """Preserve gaps and custom names, not placeholders or invented modes."""
+    names = DeviceConfigNames.from_json_string(
+        '{"ButtonNames":{"StayArm1":" ","StayArm3":"Garden","StayArm4":"Invalid"}}'
+    )
+    cap = _inventory_cap()
+    catalog = panel_inventory(_SCOPED, cap, names)
+    assert catalog.partitions == (2, 7)
+    assert [p.name for p in catalog.profiles] == ["Stay 1", "Stay 2", "Garden"]
+    assert "Garden" not in repr(catalog)
+    row = PartitionStatus.from_json(
+        {"AwayArmed": False, "Alarmed": False, "StayArmed2": False, "StayArmed3": True}
+    )
+    assert [p.active(row) for p in catalog.profiles] == [None, False, True]
+    assert catalog.profiles[0].active(replace(row, stay_armed1=True))
+    assert not panel_inventory(_DEVICE, replace(cap, stay_arm=False)).profiles
+    for bad in (
+        replace(cap, device_type_id=2),
+        replace(cap, partitions=9999),
+        replace(cap, zones=-1),
+        replace(cap, stay_arms=9999),
+    ):
+        with pytest.raises(ArmMERequestError):
+            panel_inventory(_DEVICE, bad)
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@_run
+async def test_scoped_read(monkeypatch: pytest.MonkeyPatch, bulk: bool) -> None:
+    """Only read assigned rows, with one Open, Close and session ID."""
+    async with _server(monkeypatch) as (cloud, client):
+        rows = [
+            {"Partition": n, "Alarmed": False, "AwayArmed": n == 7} for n in range(1, 9)
+        ]
+        cloud.replies["PartitionStatusAll"] = [rows]
+        cloud.replies["PartitionStatus"] = [rows[6], rows[1]]
+        cloud.replies["ZoneStatus"] = [
+            [{"ZoneId": 1, "IsActive": True, "Bypassed": False}]
+        ] * 2
+        cloud.replies["ZonePartitionStatus"] = [
+            [{"Zone": 1, "IsInPartition": True}]
+        ] * 2
+        result = await client.read_panel(
+            _SCOPED, _CODE, capability=_inventory_cap(bulk=bulk), partition=7
+        )
+        assert (
+            result.primary.selected_partition
+            and result.primary.selected_partition.away_armed
+        )
+        assert not result.primary.partitions
+        assert set(result.primary.partition_statuses) == {2, 7}
+        assert not result.primary.partition_statuses[2].away_armed
+        assert set(result.extra_zones) == {2}
+        assert result.identified_zones == {2: {1}, 7: {1}}
+        assert result.assignments[7] and result.assignments[7].contains(1)
+        assert cloud.calls.count("Open") == cloud.calls.count("Close") == 1
+        assert cloud.calls.count("PartitionStatusAll") == int(bulk)
+        assert cloud.calls.count("PartitionStatus") == (0 if bulk else 2)
+        assert cloud.calls.count("ComStatus") == 1
+        assert (
+            len(
+                {
+                    p.split("/")[-1]
+                    for p in cloud.paths
+                    if "/AlarmSystem/" in p and "Status" in p
+                }
+            )
+            == 1
+        )
+        assert {int(p.split("/")[7]) for p in cloud.paths if "/ZoneStatus/" in p} == {
+            2,
+            7,
+        }
+
+
+@_run
+async def test_batch_missing_and_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never compact a short response, read a missing row or fall back."""
+    async with _server(monkeypatch) as (cloud, client):
+        cap = _inventory_cap()
+        with pytest.raises(ArmMERequestError):
+            await client.read_panel(_SCOPED, _CODE, capability=cap, partition=1)
+        assert cloud.calls == ["Token"]
+        observation = await client.read_panel(
+            _SCOPED, _CODE, capability=cap, partition=7
+        )
+        assert not observation.primary.partition_available
+        assert not observation.extra_zones and not observation.primary.zones
+        assert "ZoneStatus" not in cloud.calls
+        assert cloud.calls[-1] == "Close"
+
+
+@_run
+async def test_batch_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancel during status without a second Open or an abandoned session."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.pause_at = "PartitionStatusAll"
+        task = asyncio.create_task(
+            client.read_panel(_SCOPED, _CODE, capability=_inventory_cap(), partition=2)
+        )
+        await asyncio.wait_for(cloud.started.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cloud.calls == ["Token", "Open", "PartitionStatusAll", "Close"]
+        cloud.resume.set()
+
+
+@_run
+async def test_batch_rejected_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired login isn't an absent secondary; stop before reading zones."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatus"] = [
+            {"Partition": 7, "Alarmed": False, "AwayArmed": False},
+            web.json_response({}, status=401),
+        ]
+        with pytest.raises(ArmMEAuthError):
+            await client.read_panel(
+                _SCOPED, _CODE, capability=_inventory_cap(bulk=False), partition=7
+            )
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatus",
+            "PartitionStatus",
+            "Close",
+        ]

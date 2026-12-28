@@ -1216,3 +1216,55 @@ async def test_single_unreadable_confirmation(
         with pytest.raises(CommandUnconfirmedError):
             await panel.invoke(mode="stay", allow_single_stay=True)
         assert panel.calls == [_CAPS, "Open", _SINGLE, "StayArm", _SINGLE, "Close"]
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    ("mode", "flag", "profile", "endpoint"),
+    [
+        ("away", "AwayArmed", 1, "AwayArm"),
+        ("sleep", "SleepArmed", 1, "SleepArm"),
+        ("stay", "StayArmed2", 2, "StayArm"),
+    ],
+)
+@_run
+async def test_individual_arming(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+    mode: str,
+    flag: str,
+    profile: int,
+    endpoint: str,
+) -> None:
+    """An explicit arm opt-in verifies the selected mode on the same target."""
+    async with _server(monkeypatch, transport) as panel:
+        ready = {**_READY, "StayArmed2": False, "SleepArmed": False}
+        panel.replies[_CAPS] = [
+            {**_SINGLE_CAP, "AwayArm": True, "StayArms": 2, "SleepArm": True}
+        ]
+        panel.replies[_SINGLE] = [ready, {**ready, flag: True}]
+        result = await panel.invoke(mode=mode, stay_id=profile, allow_single_arm=True)
+        assert result == PartitionStatus.from_json({**ready, flag: True})
+        assert panel.calls == [_CAPS, "Open", _SINGLE, endpoint, _SINGLE, "Close"]
+        assert len(panel.writes) == 1 and panel.writes[0]["Partition"] == 2
+        assert panel.writes[0].get("StayId") == (2 if mode == "stay" else None)
+
+
+@_BOTH
+@_run
+async def test_individual_arm_boundaries(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    """No disarm, no ambiguous opt-in and no arm over a conflicting mode."""
+    async with _server(monkeypatch, transport) as panel:
+        with pytest.raises(ValueError):
+            await panel.invoke(mode="disarm", allow_single_arm=True)
+        with pytest.raises(ValueError):
+            await panel.invoke(
+                mode="stay", allow_single_arm=True, allow_single_stay=True
+            )
+        assert not panel.calls
+        _single_stay(panel, _STAY)
+        with pytest.raises(CommandRejectedError):
+            await panel.invoke(mode="away", allow_single_arm=True)
+        assert not panel.writes

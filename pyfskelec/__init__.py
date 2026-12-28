@@ -16,6 +16,7 @@ from .exceptions import (
     PanelSessionError,
     PartitionStateRejectedError,
 )
+from .inventory import PanelInventory, StayProfile, panel_inventory
 from .models import (
     AccountProfile,
     AccountSubscriptions,
@@ -68,6 +69,7 @@ __all__ = [
     "DeviceSummary",
     "OperationResult",
     "PanelHealth",
+    "PanelInventory",
     "PanelOpenNotSentError",
     "PanelOpenRejectedError",
     "PanelSessionError",
@@ -77,6 +79,7 @@ __all__ = [
     "PartitionStateRejectedError",
     "PartitionStatus",
     "PingResult",
+    "StayProfile",
     "TokenBundle",
     "WifiDiagnostics",
     "WifiMode",
@@ -87,5 +90,6 @@ __all__ = [
     "bypass_blocked_reason",
     "control_blocked_reason",
     "new_session_id",
+    "panel_inventory",
     "valid_panel_code",
 ]

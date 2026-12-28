@@ -991,13 +991,18 @@ class ArmMEClient:
         partition: int = 1,
         stay_id: int = 1,
         allow_single_stay: bool = False,
+        allow_single_arm: bool = False,
     ) -> PartitionStatus:
-        """Verify a mode change; opt in separately to single-status Stay 1."""
+        """Verify a mode change; single-status arming needs explicit opt-in."""
         result = self._control(
             device,
             panel_code,
             PartitionCommand(
-                partition, mode, stay_id, allow_single_stay=allow_single_stay
+                partition,
+                mode,
+                stay_id,
+                allow_single_stay=allow_single_stay,
+                allow_single_arm=allow_single_arm,
             ),
         )
         assert isinstance(result, PartitionStatus)
