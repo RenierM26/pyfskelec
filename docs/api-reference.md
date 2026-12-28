@@ -86,6 +86,24 @@ is a logging-oriented helper, not a data-returning loop. It uses
 
 ## Snapshots and watching
 
+Both HTTPS clients accept a previously fetched `DeviceCapability` as
+`capability=` on `read_snapshot`. The synchronous `watch_panel` accepts
+the same keyword. Pass the matching device and capability from discovery.
+A panel advertising `PartitionStatus` without `PartitionAllStatus` gets
+one single-partition status request for the requested number. The client
+checks assignment and known capacity before Open. It does not fetch more
+metadata or try a different endpoint after an error. If the bulk flag is
+set, neither flag is set, or the argument is omitted, the existing bulk
+request is unchanged.
+
+Use `snapshot.partition_statuses` for a mapping keyed by actual partition
+numbers on either route. For a single response, `single_partition` holds
+the row and the positional `partitions` tuple is empty: a response for 7
+never appears at position 1. The response must be an object with valid
+status fields. An explicit `Partition` must match the request; an omitted
+number is taken from the request. No other partitions are inferred.
+This read support does not grant any new command capabilities.
+
 Both HTTP snapshot types expose `selected_partition`, `partition_available`
 and `alarm_state`. The requested partition is one-based. An empty or short
 list can be a valid response without a row for that partition. In that case
@@ -105,7 +123,7 @@ the ArmME MQTT status word always reports the AC bit.
 `PanelStateUpdate.available` describes the poll, not the presence of a
 specific partition.
 
-- `read_snapshot(device, panel_code, *, partition=1, wifi="off")` returns a `PanelSnapshot`:
+- `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None)` returns a `PanelSnapshot`:
   `device_id`, the selected `partition`, an ordered tuple of `partitions`, an
   ordered tuple of `zones` for that partition, and `communicator` status.
   Like the async client, it exposes `signal_sim1` and `signal_sim2` from
@@ -114,7 +132,7 @@ specific partition.
   share one session and run sequentially, not atomically. A result is
   returned only after a confirmed close. A failed read or unconfirmed close
   does not return a partial snapshot.
-- `watch_panel(device, panel_code, *, partition=1, interval=60, max_backoff=300, stop_event=None)`
+- `watch_panel(device, panel_code, *, partition=1, interval=60, max_backoff=300, stop_event=None, capability=None)`
   synchronously yields `PanelStateUpdate` values. On a good sample,
   `update.available` is true and `update.snapshot` holds the snapshot. On
   a status read failure with confirmed cleanup, the first failure emits
@@ -159,9 +177,9 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off")` with a string
+- Await `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None)` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
-  reads all partitions and the selected partition's zones, optionally reads
+  reads partition status and the selected partition's zones, optionally reads
   communicator status, then confirms the close. The returned
   `MonitoringSnapshot` contains `device_id`, `partition`, `partitions`,
   `zones`, `signal_sim1` and `signal_sim2` from the open response,

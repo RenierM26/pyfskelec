@@ -30,13 +30,19 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
     if device is None or not device.enabled:
         raise ValueError("Configured panel is missing or disabled")
     properties = await client.get_device_properties(device.device_id)
+    capability = await client.get_device_capability(device.device_id)
 
     async def async_update_data():
-        return await client.read_snapshot(device, panel_code, partition=1)
+        return await client.read_snapshot(
+            device, panel_code, partition=1, capability=capability
+        )
 
     return properties, async_update_data
 ```
 
+- Discover partition entities from `snapshot.partition_statuses.items()` so
+  single-partition responses keep their actual number. Poll only the
+  configured, authorized partitions, not the full advertised capacity.
 - Keep one client per account. Home Assistant owns the HTTP session; do
   not close it. Cache discovery and configured names separately from the
   status poll. Do not run `watch_panel()` alongside a `DataUpdateCoordinator`.

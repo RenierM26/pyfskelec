@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Support HTTPS snapshots and watching for devices advertising
+  `PartitionStatus` but not `PartitionAllStatus`. Supply `capability=`
+  from discovery and use `partition_statuses` for numbered observations.
+
 - Add optional panel link flags, the raw serial state and a separately
   reported communicator mains fault to HTTPS snapshots. Preserve the
   existing AC boolean and distinguish missing readings.

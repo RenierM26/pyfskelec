@@ -976,9 +976,20 @@ class _PartitionView:
     partition: int
     partitions: tuple[PartitionStatus, ...]
 
+    single_partition: PartitionStatus | None
+
+    @property
+    def partition_statuses(self) -> dict[int, PartitionStatus]:
+        """Return only observed states keyed by their actual one-based numbers."""
+        if self.single_partition is not None:
+            return {self.partition: self.single_partition}
+        return dict(enumerate(self.partitions, 1))
+
     @property
     def selected_partition(self) -> PartitionStatus | None:
         """Return None for a partial response, never a different partition."""
+        if self.single_partition is not None:
+            return self.single_partition
         if 1 <= self.partition <= len(self.partitions):
             return self.partitions[self.partition - 1]
         return None
@@ -1010,6 +1021,7 @@ class PanelSnapshot(_PartitionView):
     signal_sim2: float | None = None
     health: PanelHealth = field(default_factory=PanelHealth)
     wifi_report: WifiReport = field(default_factory=WifiReport)
+    single_partition: PartitionStatus | None = None
 
 
 @dataclass(frozen=True)

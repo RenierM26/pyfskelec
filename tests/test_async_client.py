@@ -20,6 +20,7 @@ import pytest
 from pyfskelec import (
     ArmMEAuthError,
     ArmMERequestError,
+    DeviceCapability,
     DeviceSummary,
     PanelOpenNotSentError,
     async_client,
@@ -1360,3 +1361,151 @@ async def test_no_communicator_report(monkeypatch: pytest.MonkeyPatch) -> None:
         assert data.communicator is None
         assert data.health.communicator_ac_failure is None
         assert data.partition_available
+
+
+_SINGLE = DeviceCapability.from_json(
+    {
+        "DeviceTypeId": 7,
+        "Partitions": 8,
+        "PartitionStatus": True,
+        "PartitionAllStatus": False,
+    }
+)
+_SINGLE_ROW = {"AwayArmed": False, "Alarmed": True}
+
+
+@pytest.mark.parametrize("number", [1, 7])
+@_run
+async def test_single_partition_snapshot(
+    monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    """Request and expose exactly the selected status and its zones in one session."""
+    async with _server(monkeypatch) as (cloud, client):
+        reply = {**_SINGLE_ROW, "Partition": number} if number == 1 else _SINGLE_ROW
+        cloud.replies["PartitionStatus"] = [reply]
+        snapshot = await client.read_snapshot(
+            _DEVICE, _CODE, partition=number, capability=_SINGLE
+        )
+        row = snapshot.selected_partition
+        assert row is not None and row.alarmed
+        assert snapshot.partition_available
+        assert snapshot.partitions == ()
+        assert snapshot.partition_statuses == {number: row}
+        assert snapshot.zones[0].is_active
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatus",
+            "ZoneStatus",
+            "ComStatus",
+            "Close",
+        ]
+        sid = cloud.paths[2].rsplit("/", 1)[1]
+        assert sid
+        suffix = f"7/42/{_CODE}/{number}/{DEFAULT_CLIENT_ID}/0/{sid}"
+        assert cloud.paths[2:4] == [
+            f"/api/AlarmSystem/{kind}/{suffix}"
+            for kind in ("PartitionStatus", "ZoneStatus")
+        ]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        [],
+        [_SINGLE_ROW],
+        {},
+        {"Message": _CODE},
+        {"Alarmed": True},
+        {**_SINGLE_ROW, "Succeeded": False},
+        {**_SINGLE_ROW, "Partition": True},
+        {**_SINGLE_ROW, "Partition": 7},
+        {**_SINGLE_ROW, "Partition": "1"},
+        {**_SINGLE_ROW, "AwayArmed": _CODE},
+    ],
+)
+@_run
+async def test_invalid_single_partition(
+    monkeypatch: pytest.MonkeyPatch, reply: object
+) -> None:
+    """Do not continue, retry a different endpoint or echo an invalid status."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatus"] = [reply]
+        with pytest.raises(ArmMERequestError) as raised:
+            await client.read_snapshot(_DEVICE, _CODE, capability=_SINGLE)
+        assert _CODE not in "".join(traceback.format_exception(raised.value))
+        assert cloud.calls == ["Token", "Open", "PartitionStatus", "Close"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        replace(_SINGLE, partition_all_status=True),
+        replace(_SINGLE, partition_status=False),
+    ],
+)
+@_run
+async def test_bulk_snapshot_route(
+    monkeypatch: pytest.MonkeyPatch, capability: DeviceCapability
+) -> None:
+    """Use the existing bulk route when supported or when neither flag is known."""
+    async with _server(monkeypatch) as (cloud, client):
+        snapshot = await client.read_snapshot(_DEVICE, _CODE, capability=capability)
+        assert cloud.calls == ["Token", *_POLL]
+        assert snapshot.single_partition is None
+        assert snapshot.partition_statuses == {1: snapshot.partitions[0]}
+
+
+@pytest.mark.parametrize(
+    ("capability", "partition"), [(replace(_SINGLE, device_type_id=8), 7), (_SINGLE, 1)]
+)
+@_run
+async def test_unverified_single_target(
+    monkeypatch: pytest.MonkeyPatch, capability: DeviceCapability, partition: int
+) -> None:
+    """Reject a wrong device type or a missing assignment before Open."""
+    async with _server(monkeypatch) as (cloud, client):
+        device = DeviceSummary.from_json(
+            {**_DEVICE_ROW, "PartitionAccess": [{"Partition": 7}]}
+        )
+        with pytest.raises(ArmMERequestError):
+            await client.read_snapshot(
+                device, _CODE, partition=partition, capability=capability
+            )
+        assert cloud.calls == ["Token"]
+
+
+@_run
+async def test_single_partition_close_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An uncertain Close still blocks a second Open on single-only panels."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatus"] = [_SINGLE_ROW]
+        cloud.replies["Close"] = [web.Response(status=503)]
+        for _ in range(2):
+            with pytest.raises(PanelSessionError):
+                await client.read_snapshot(_DEVICE, _CODE, capability=_SINGLE)
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatus",
+            "ZoneStatus",
+            "ComStatus",
+            "Close",
+        ]
+        assert client.panel_session_pending(_DEVICE.device_id)
+
+
+@pytest.mark.parametrize("route", ["PartitionStatusAll", "PartitionStatus"])
+@_run
+async def test_no_status_route_fallback(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A 404 on the advertised route never causes a speculative second read."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies[route] = [web.Response(status=404)]
+        cap = replace(_SINGLE, partition_all_status=route == "PartitionStatusAll")
+        with pytest.raises(ArmMERequestError):
+            await client.read_snapshot(_DEVICE, _CODE, capability=cap)
+        assert cloud.calls == ["Token", "Open", route, "Close"]

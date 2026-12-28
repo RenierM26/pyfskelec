@@ -58,6 +58,7 @@ from ._protocol import (
     _parse_devices,
     _parse_panel_object,
     _parse_panel_status,
+    _parse_single_partition,
     _parse_token_data,
     close_payload,
     communicator_path,
@@ -65,6 +66,8 @@ from ._protocol import (
     open_payload,
     panel_action_payload,
     panel_status_path,
+    single_partition_path,
+    use_single_partition_status,
 )
 from ._session import PanelSessions, parse_open_info, require_close, require_open
 from .const import (
@@ -1175,16 +1178,23 @@ class ArmMEClient:
         *,
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
+        capability: DeviceCapability | None = None,
     ) -> PanelSnapshot:
-        """Poll once. Only network/full reads IPs; only signal/full scans."""
+        """Poll once, using the supplied capability to select the status route.
+
+        Only network/full reads IPs; only signal/full scans.
+        """
         _wifi.validate_mode(wifi)
         if type(partition) is not int or partition < 1:
             raise ValueError("partition must be a positive integer")
 
+        single = use_single_partition_status(device, capability, partition)
         result: PanelSnapshot | ArmMERequestError
         with self.panel_session(device, panel_code) as (sid, info):
             try:
-                snapshot = self._read_snapshot(device, panel_code, partition, sid)
+                snapshot = self._read_snapshot(
+                    device, panel_code, partition, sid, single=single
+                )
                 probe = self._wifi_diagnostics(device, sid, wifi)
                 result = replace(
                     snapshot,
@@ -1205,12 +1215,31 @@ class ArmMEClient:
         return result
 
     def _read_snapshot(
-        self, device: DeviceSummary, panel_code: str, partition: int, session_id: str
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        partition: int,
+        session_id: str,
+        *,
+        single: bool,
     ) -> PanelSnapshot:
         request_args = (device.device_type_id, device.device_id, panel_code)
-        partitions = self.partition_status_all(*request_args, session_id=session_id)
-        if isinstance(partitions, ApiFailure):
-            raise ArmMERequestError("Panel snapshot partition status is unavailable")
+        selected = None
+        if single:
+            path = single_partition_path(
+                device, panel_code, partition, self.client_id, session_id
+            )
+            selected = _parse_single_partition(
+                self.get_json(path), partition, panel_code
+            )
+            partitions: list[PartitionStatus] = []
+        else:
+            rows = self.partition_status_all(*request_args, session_id=session_id)
+            if isinstance(rows, ApiFailure):
+                raise ArmMERequestError(
+                    "Panel snapshot partition status is unavailable"
+                )
+            partitions = rows
         zones = self.zone_status(
             *request_args, partition=partition, session_id=session_id
         )
@@ -1218,7 +1247,12 @@ class ArmMEClient:
             raise ArmMERequestError("Panel snapshot zone status is unavailable")
         communicator = self.get_com_status(*request_args, session_id=session_id)
         return PanelSnapshot(
-            device.device_id, partition, tuple(partitions), tuple(zones), communicator
+            device.device_id,
+            partition,
+            tuple(partitions),
+            tuple(zones),
+            communicator,
+            single_partition=selected,
         )
 
     def watch_panel(
@@ -1230,6 +1264,7 @@ class ArmMEClient:
         interval: float = 60.0,
         max_backoff: float = 300.0,
         stop_event: Event | None = None,
+        capability: DeviceCapability | None = None,
     ) -> Iterator[PanelStateUpdate]:
         """Poll over HTTPS, yielding only status changes or availability transitions."""
         if not 0 < interval <= max_backoff <= TIMEOUT_MAX:
@@ -1244,7 +1279,9 @@ class ArmMEClient:
         while not stop.is_set():
             snapshot: PanelSnapshot | None
             try:
-                snapshot = self.read_snapshot(device, panel_code, partition=partition)
+                snapshot = self.read_snapshot(
+                    device, panel_code, partition=partition, capability=capability
+                )
             except _SnapshotReadError:
                 snapshot = None
                 wait = delay

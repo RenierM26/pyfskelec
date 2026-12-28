@@ -10,7 +10,13 @@ from urllib.parse import quote, quote_plus, urlsplit
 import uuid
 
 from .exceptions import ArmMEAuthError, ArmMERequestError
-from .models import ApiFailure, DeviceCapability, DeviceSummary, TokenBundle
+from .models import (
+    ApiFailure,
+    DeviceCapability,
+    DeviceSummary,
+    PartitionStatus,
+    TokenBundle,
+)
 
 _DEVICES = "/api/mydevices/list"
 _PROPERTIES = "/api/AlarmPanelConfig/GetDeviceProperties"
@@ -21,6 +27,7 @@ _REALTIME_PROPERTIES = "/api/AlarmPanelConfig/GetDeviceRealtimeProperties"
 _OPEN_CONNECTION = "/api/DeviceConnection/Open"
 _CLOSE_CONNECTION = "/api/DeviceConnection/Close"
 _PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
+_SINGLE_PARTITION_STATUS = "/api/AlarmSystem/PartitionStatus"
 _ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
 _COM_STATUS = "/api/AlarmSystem/ComStatus"
 _ZONE_BYPASS = "/api/AlarmSystem/ZoneBypass"
@@ -33,6 +40,7 @@ _PANEL_PRIVATE_ENDPOINTS = (
     _REALTIME_PROPERTIES,
     _OPEN_CONNECTION,
     _PARTITION_STATUS,
+    _SINGLE_PARTITION_STATUS,
     _ZONE_STATUS,
     _COM_STATUS,
     _ZONE_BYPASS,
@@ -136,6 +144,20 @@ def _parse_panel_status[PanelResult](
     return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
 
 
+def _parse_single_partition(
+    data: object, partition: int, panel_code: str
+) -> PartitionStatus:
+    """Match the single object to the requested number, not list position 1."""
+    if not isinstance(data, dict) or data.get("Succeeded", True) is not True:
+        raise ArmMERequestError("Partition status not confirmed")
+    number = data.get("Partition", partition)
+    if type(number) is not int or number != partition:
+        raise ArmMERequestError("Inconsistent partition number")
+    return _parse_panel_object(
+        data, PartitionStatus.from_json, _SINGLE_PARTITION_STATUS, panel_code
+    )
+
+
 def _parse_capability(data: object) -> DeviceCapability:
     """Do not interpret a rejection or a malformed flag as permission to write."""
     if isinstance(data, dict) and data.get("Succeeded", True) is not True:
@@ -233,6 +255,37 @@ def panel_action_payload(
         "Rep": int(rep),
         "SessionId": session_id,
     }
+
+
+def use_single_partition_status(
+    device: DeviceSummary, capability: DeviceCapability | None, partition: int
+) -> bool:
+    """Select the advertised read route before Open. Never probe after an error."""
+    if capability is None:
+        return False
+    if capability.device_type_id not in (0, device.device_type_id):
+        raise ArmMERequestError("Unexpected device type for monitoring")
+    if capability.partition_all_status or not capability.partition_status:
+        return False
+    if (
+        capability.partitions and partition > capability.partitions
+    ) or not device.has_partition_access(partition):
+        raise ArmMERequestError("Requested partition unavailable")
+    return True
+
+
+def single_partition_path(
+    device: DeviceSummary,
+    panel_code: str,
+    partition: int,
+    client_id: str,
+    session_id: str,
+) -> str:
+    """Request a single alarm state (not the partition's list of zones)."""
+    return (
+        f"{_SINGLE_PARTITION_STATUS}/{device.device_type_id}/{device.device_id}/"
+        f"{panel_code}/{partition}/{client_id}/0/{session_id}"
+    )
 
 
 def panel_status_path(
