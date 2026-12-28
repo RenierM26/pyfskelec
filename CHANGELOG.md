@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.8](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.8) — 2026-12-28
+
 - Support HTTPS snapshots and watching for devices advertising
   `PartitionStatus` but not `PartitionAllStatus`. Supply `capability=`
   from discovery and use `partition_statuses` for numbered observations.
