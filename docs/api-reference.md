@@ -177,6 +177,20 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
+- Await `read_panel(device, panel_code, *, capability, partition, include_zone_assignments=True, zone_partitions=None, wifi="off")`
+  to read all assigned alarm states in one guarded session. Use
+  `batch.primary.partition_statuses` for observed states by original number.
+  A failed login during a partition or zone read ends the batch without a
+  retry. Zone status and membership default to all reporting partitions.
+  To narrow those reads, supply a tuple of distinct, authorized integer
+  partition numbers **including the primary**. Invalid selections raise
+  `ArmMERequestError` before Open. For example, with primary 7, use
+  `zone_partitions=(7,)` for primary zones only, or `(7, 2)` to also read
+  partition 2. Reads follow the normal primary-first order, never target
+  missing status rows and still respect capability flags. Omitted sources
+  have no entries in `extra_zones`, `identified_zones` or `assignments`;
+  this is not evidence of exclusion. `include_zone_assignments=False`
+  skips membership checks only.
 - Await `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None, include_zone_assignments=False)` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads partition status and the selected partition's zones, optionally reads

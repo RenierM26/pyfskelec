@@ -145,6 +145,12 @@ remains scoped: `primary.zones`, `extra_zones`, optional `assignments` and
 checks if caching it for an unchanged scope. Do not retry a refused Open
 or unconfirmed Close. Existing `read_snapshot` behavior is unchanged.
 
+If only the primary zone list is needed, pass `zone_partitions=(primary,)`
+to `read_panel`. This reduces eight zone requests to one on an eight-partition
+panel without dropping alarm states. Omit the argument to read zones for
+every reporting partition. See [the async API](docs/api-reference.md#async-https-monitoring)
+for selecting additional sources.
+
 Both verified clients accept `allow_single_arm=True` on
 `set_partition_mode` to allow advertised Away, Sleep and numbered Stay
 on individual-status panels. Preflight and read-back must explicitly

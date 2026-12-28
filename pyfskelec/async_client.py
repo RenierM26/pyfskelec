@@ -747,12 +747,15 @@ class AsyncArmMEClient:
         scope: _ReadScope,
         statuses: dict[int, PartitionStatus],
         limit: int | None,
+        zone_partitions: tuple[int, ...] | None,
     ) -> PanelBatch:
         links: dict[int, ZoneAssignments | None] = {}
         zones: dict[int, tuple[ZoneStatus, ...]] = {}
         identified: dict[int, frozenset[int]] = {}
         if scope.capability.zone_status and scope.capability.zones:
             for n in statuses:
+                if zone_partitions is not None and n not in zone_partitions:
+                    continue
                 try:
                     zones[n], identified[n] = await self._batch_zones(scope, n)
                 except ArmMERequestError as err:
@@ -787,6 +790,7 @@ class AsyncArmMEClient:
         capability: DeviceCapability,
         partition: int,
         include_zone_assignments: bool = True,
+        zone_partitions: tuple[int, ...] | None = None,
         wifi: _wifi.WifiMode = "off",
     ) -> PanelBatch:
         """Observe assigned HTTPS partitions in one guarded session.
@@ -794,6 +798,10 @@ class AsyncArmMEClient:
         Use partition_statuses rather than the positional partitions tuple.
         Missing secondary reports are unavailable, never filled from another
         target. Caller supplies a freshly verified device and capability.
+
+        By default read zones for every reporting partition. Pass a tuple
+        of distinct granted numbers including the primary to limit zone
+        status and membership requests, without filtering alarm states.
         """
         _wifi.validate_mode(wifi)
         inventory = panel_inventory(device, capability)
@@ -805,6 +813,17 @@ class AsyncArmMEClient:
             or not valid_panel_code(panel_code)
         ):
             raise ArmMERequestError("Unavailable HTTPS panel scope")
+        if zone_partitions is not None and (
+            type(zone_partitions) is not tuple
+            or len(zone_partitions) > len(inventory.partitions)
+            or any(
+                type(n) is not int or n not in inventory.partitions
+                for n in zone_partitions
+            )
+            or partition not in zone_partitions
+            or len(set(zone_partitions)) != len(zone_partitions)
+        ):
+            raise ArmMERequestError("Unavailable HTTPS zone scope")
         limit = _assignments.assignment_limit(
             device,
             capability,
@@ -819,7 +838,7 @@ class AsyncArmMEClient:
                     device, panel_code, new_session_id(), capability, partition
                 )
                 statuses = await self._batch_status(scope, numbers)
-                batch = await self._batch_links(scope, statuses, limit)
+                batch = await self._batch_links(scope, statuses, limit, zone_partitions)
                 com, cached = await self._communicator(device, scope.sid)
                 probe = await self._wifi_diagnostics(device, scope.sid, wifi)
             if com is not None and not cached and self._interval:

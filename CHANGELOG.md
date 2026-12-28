@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Limit zone reads in `AsyncArmMEClient.read_panel` with the optional
+  `zone_partitions` tuple. Alarm monitoring still covers all assigned
+  partitions. Omitting the argument preserves the existing behavior.
+
 ## [0.3.10](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.10) — 2026-12-28
 
 - Discover assigned HTTPS partitions and named Stay profiles from metadata.
