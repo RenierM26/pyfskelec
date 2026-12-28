@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.11](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.11) — 2026-12-28
+
 - Let async verified controls refresh target metadata and apply a caller's
   policy under the command lock with one capability lookup. Keep default
   behavior for callers that do not supply an approval callback.
