@@ -13,7 +13,13 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 
-from pyfskelec import ArmMEAuthError, ArmMEClient, ArmMERequestError, DeviceSummary
+from pyfskelec import (
+    ArmMEAuthError,
+    ArmMEClient,
+    ArmMERequestError,
+    DeviceCapability,
+    DeviceSummary,
+)
 
 _DEVICE = DeviceSummary.from_json({"DeviceId": 2, "DeviceTypeId": 1})
 _CODE = "fixture-panel-code"
@@ -520,3 +526,80 @@ def test_snapshot_health_and_wifi_outcomes(
         for value in ("fixture-network", "private-network", "192.0.2.1")
     )
     assert _calls(request)[-1] == ("POST", _CLOSE)
+
+
+_SINGLE = DeviceCapability.from_json(
+    {
+        "DeviceTypeId": 1,
+        "Partitions": 8,
+        "PartitionStatus": True,
+        "PartitionAllStatus": False,
+    }
+)
+
+
+def test_watch_single_partition(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """A lone object without a number belongs to the requested partition."""
+    client, request = authorized
+    replies = _sample(active=True)
+    replies[1] = _response({"AwayArmed": True, "Alarmed": False})
+    request.side_effect = replies
+    updates = client.watch_panel(_DEVICE, _CODE, partition=7, capability=_SINGLE)
+    snapshot = next(updates).snapshot
+    assert snapshot is not None and snapshot.partition_available
+    row = snapshot.selected_partition
+    assert row is not None and row.away_armed
+    assert snapshot.partitions == () and snapshot.partition_statuses == {7: row}
+    assert snapshot.zones[0].is_active
+    calls = _calls(request)
+    sid = calls[1][1].rsplit("/", 1)[1]
+    assert sid
+    assert _CODE not in calls[3][1]
+    assert calls == [
+        ("POST", _OPEN),
+        ("GET", f"/api/AlarmSystem/PartitionStatus/1/2/{_CODE}/7/fixture/0/{sid}"),
+        ("GET", f"{_ZONES}1/2/{_CODE}/7/fixture/0/{sid}"),
+        ("GET", f"{_COMM}1/2/fixture/0/{sid}"),
+        ("POST", _CLOSE),
+    ]
+
+
+def test_single_read_error_privacy(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """Do not leak the code-bearing route or the provider body in HTTP errors."""
+    client, request = authorized
+    rejected = _response({"Message": _CODE})
+    rejected.status_code = 404
+    request.side_effect = [
+        _response({"Succeeded": True}),
+        rejected,
+        _response({"Succeeded": True}),
+    ]
+    with pytest.raises(ArmMERequestError) as raised:
+        client.read_snapshot(_DEVICE, _CODE, capability=_SINGLE)
+    assert _CODE not in "".join(traceback.format_exception(raised.value))
+    assert [path.split("/")[3] for _, path in _calls(request)] == [
+        "Open",
+        "PartitionStatus",
+        "Close",
+    ]
+
+
+def test_single_failure_does_not_publish(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """A structured refusal with status-like fields is not a sample."""
+    client, request = authorized
+    request.side_effect = [
+        _response({"Succeeded": True}),
+        _response({"Succeeded": False, "AwayArmed": False, "Alarmed": False}),
+        _response({"Succeeded": True}),
+    ]
+    update = next(client.watch_panel(_DEVICE, _CODE, capability=_SINGLE))
+    assert not update.available
+    assert _calls(request)[-1] == ("POST", _CLOSE)
+
+
+def test_single_denied_before_open(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """Reject a target above the advertised limit before submitting the code."""
+    client, request = authorized
+    with pytest.raises(ArmMERequestError):
+        client.read_snapshot(_DEVICE, _CODE, partition=9, capability=_SINGLE)
+    request.assert_not_called()

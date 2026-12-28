@@ -39,12 +39,15 @@ from ._protocol import (
     _parse_devices,
     _parse_panel_object,
     _parse_panel_status,
+    _parse_single_partition,
     _parse_token_data,
     close_payload,
     communicator_path,
     new_session_id,
     open_payload,
     panel_status_path,
+    single_partition_path,
+    use_single_partition_status,
 )
 from ._session import PanelSessions, parse_open_info, require_close, require_open
 from .const import (
@@ -136,6 +139,7 @@ class MonitoringSnapshot(_PartitionView):
     sigfox_enabled: bool | None = None
     health: PanelHealth = field(default_factory=PanelHealth)
     wifi_report: _wifi.WifiReport = field(default_factory=_wifi.WifiReport)
+    single_partition: PartitionStatus | None = None
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -597,8 +601,12 @@ class AsyncArmMEClient:
         *,
         partition: int = 1,
         wifi: _wifi.WifiMode = "off",
+        capability: DeviceCapability | None = None,
     ) -> MonitoringSnapshot:
-        """Poll once. Only network/full reads IPs; only signal/full scans."""
+        """Poll once, using the supplied capability to select the status route.
+
+        Only network/full reads IPs; only signal/full scans.
+        """
         _wifi.validate_mode(wifi)
         if any(
             type(n) is not int or n < 1
@@ -609,6 +617,7 @@ class AsyncArmMEClient:
             )
         if not valid_panel_code(panel_code):
             raise ValueError("panel_code must be a string of digits")
+        single = use_single_partition_status(device, capability, partition)
         async with self._lock:
             async with self._panel(device, panel_code) as info:
                 sid = new_session_id()
@@ -619,14 +628,25 @@ class AsyncArmMEClient:
                     DEFAULT_CLIENT_ID,
                     sid,
                 )
-                parts = _parse_panel_status(
-                    await self._get(panel_status_path(*args)),
-                    PartitionStatus.from_json,
-                    _PARTITION_STATUS,
-                    panel_code,
-                )
-                if isinstance(parts, ApiFailure):
-                    raise ArmMERequestError("Partition status unavailable")
+                selected = None
+                if single:
+                    path = single_partition_path(
+                        device, panel_code, partition, DEFAULT_CLIENT_ID, sid
+                    )
+                    selected = _parse_single_partition(
+                        await self._get(path), partition, panel_code
+                    )
+                    parts: list[PartitionStatus] = []
+                else:
+                    rows = _parse_panel_status(
+                        await self._get(panel_status_path(*args)),
+                        PartitionStatus.from_json,
+                        _PARTITION_STATUS,
+                        panel_code,
+                    )
+                    if isinstance(rows, ApiFailure):
+                        raise ArmMERequestError("Partition status unavailable")
+                    parts = rows
                 zones = _parse_panel_status(
                     await self._get(panel_status_path(*args, partition=partition)),
                     ZoneStatus.from_json,
@@ -650,6 +670,7 @@ class AsyncArmMEClient:
                 cached,
                 wifi=probe.wifi,
                 wifi_report=probe.report,
+                single_partition=selected,
                 health=PanelHealth.from_session(info, com),
                 sigfox_enabled=info.sigfox_enabled
                 if isinstance(info.sigfox_enabled, bool)
