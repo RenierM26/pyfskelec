@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Discover assigned HTTPS partitions and named Stay profiles from metadata.
+  Read all assigned states in one optional async panel session. Explicitly
+  opt in to verified individual Away, Sleep or numbered Stay arming.
+
 ## [0.3.9](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.9) — 2026-12-28
 
 - Read optional HTTPS zone assignments in an existing snapshot session.

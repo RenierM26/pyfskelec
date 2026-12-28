@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from time import monotonic
@@ -68,6 +68,7 @@ from .exceptions import (
     PanelOpenRejectedError,
     PanelSessionError,
 )
+from .inventory import panel_inventory
 from .models import (
     ApiFailure,
     ComStatus,
@@ -94,6 +95,7 @@ except ModuleNotFoundError as error:
 __all__ = [
     "AsyncArmMEClient",
     "MonitoringSnapshot",
+    "PanelBatch",
     "PanelOpenNotSentError",
     "PanelSessionError",
 ]
@@ -143,6 +145,56 @@ class MonitoringSnapshot(_PartitionView):
     wifi_report: _wifi.WifiReport = field(default_factory=_wifi.WifiReport)
     single_partition: PartitionStatus | None = None
     zone_assignments: ZoneAssignments | None = field(default=None, repr=False)
+    # A scoped batch never exposes unauthorized bulk rows through the raw tuple.
+    scoped: dict[int, PartitionStatus] | None = field(default=None, repr=False)
+
+    @property
+    def partition_statuses(self) -> dict[int, PartitionStatus]:
+        """Return observed, authorized rows keyed by original partition ID."""
+        return (
+            self.scoped.copy()
+            if self.scoped is not None
+            else super().partition_statuses
+        )
+
+    @property
+    def selected_partition(self) -> PartitionStatus | None:
+        """Keep gaps in a scoped bulk response."""
+        return (
+            self.scoped.get(self.partition)
+            if self.scoped is not None
+            else super().selected_partition
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PanelBatch:
+    """Single-session HTTPS observations; no guessed zone associations."""
+
+    primary: MonitoringSnapshot
+    extra_zones: dict[int, tuple[ZoneStatus, ...]] = field(repr=False)
+    assignments: dict[int, ZoneAssignments | None] = field(repr=False)
+    identified_zones: dict[int, frozenset[int]] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadScope:
+    device: DeviceSummary
+    pin: str = field(repr=False)
+    sid: str = field(repr=False)
+    capability: DeviceCapability
+    primary: int
+
+    def path(self, zone_partition: int | None = None) -> str:
+        """Use the same session for all explicitly scoped reads."""
+        return panel_status_path(
+            self.device.device_type_id,
+            self.device.device_id,
+            self.pin,
+            DEFAULT_CLIENT_ID,
+            self.sid,
+            partition=zone_partition,
+        )
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -487,13 +539,18 @@ class AsyncArmMEClient:
         partition: int = 1,
         stay_id: int = 1,
         allow_single_stay: bool = False,
+        allow_single_arm: bool = False,
     ) -> PartitionStatus:
-        """Verify a mode change; opt in separately to single-status Stay 1."""
+        """Verify a mode change; single-status arming needs explicit opt-in."""
         result = await self._control(
             device,
             panel_code,
             PartitionCommand(
-                partition, mode, stay_id, allow_single_stay=allow_single_stay
+                partition,
+                mode,
+                stay_id,
+                allow_single_stay=allow_single_stay,
+                allow_single_arm=allow_single_arm,
             ),
         )
         assert isinstance(result, PartitionStatus)
@@ -633,6 +690,154 @@ class AsyncArmMEClient:
         if status == 401:
             raise ArmMEAuthError("ArmME authentication rejected")
         return _assignments.parse_assignments(data, partition, limit)
+
+    async def _batch_get(self, path: str) -> object:
+        """Do not retry or mistake an expired login for an absent secondary."""
+        status, data = await self._send("GET", path)
+        if status == 401:
+            raise ArmMEAuthError("ArmME authentication rejected")
+        if status != 200:
+            raise ArmMERequestError(f"ArmME status request failed: HTTP {status}")
+        return data
+
+    async def _batch_status(
+        self, scope: _ReadScope, numbers: tuple[int, ...]
+    ) -> dict[int, PartitionStatus]:
+        if scope.capability.partition_all_status:
+            rows = _parse_panel_status(
+                await self._batch_get(scope.path()),
+                PartitionStatus.from_json,
+                _PARTITION_STATUS,
+                scope.pin,
+            )
+            if isinstance(rows, ApiFailure):
+                raise ArmMERequestError("Partition status unavailable")
+            return {n: rows[n - 1] for n in numbers if n <= len(rows)}
+        result = {}
+        for n in numbers:
+            path = single_partition_path(
+                scope.device, scope.pin, n, DEFAULT_CLIENT_ID, scope.sid
+            )
+            try:
+                result[n] = _parse_single_partition(
+                    await self._batch_get(path), n, scope.pin
+                )
+            except ArmMERequestError as err:
+                if n == scope.primary or isinstance(err, _TransportError):
+                    raise
+        return result
+
+    async def _batch_zones(
+        self, scope: _ReadScope, n: int
+    ) -> tuple[tuple[ZoneStatus, ...], frozenset[int]]:
+        data = await self._batch_get(scope.path(n))
+        rows = _parse_panel_status(data, ZoneStatus.from_json, _ZONE_STATUS, scope.pin)
+        if isinstance(rows, ApiFailure) or len(rows) > scope.capability.zones:
+            raise ArmMERequestError("Invalid zone report")
+        # The parser already verified every explicit ID against its position.
+        ids = (
+            frozenset(k for k, item in enumerate(data, 1) if "ZoneId" in item)
+            if isinstance(data, list)
+            else frozenset()
+        )
+        return tuple(rows), ids
+
+    async def _batch_links(
+        self,
+        scope: _ReadScope,
+        statuses: dict[int, PartitionStatus],
+        limit: int | None,
+    ) -> PanelBatch:
+        links: dict[int, ZoneAssignments | None] = {}
+        zones: dict[int, tuple[ZoneStatus, ...]] = {}
+        identified: dict[int, frozenset[int]] = {}
+        if scope.capability.zone_status and scope.capability.zones:
+            for n in statuses:
+                try:
+                    zones[n], identified[n] = await self._batch_zones(scope, n)
+                except ArmMERequestError as err:
+                    if n == scope.primary or isinstance(err, _TransportError):
+                        raise
+                    continue
+                if limit is not None:
+                    links[n] = await self._zone_assignments(
+                        scope.device, scope.pin, n, scope.sid, limit
+                    )
+        primary = MonitoringSnapshot(
+            scope.device.device_id,
+            scope.primary,
+            (),
+            zones.pop(scope.primary, ()),
+            None,
+            None,
+            None,
+            False,
+            single_partition=None
+            if scope.capability.partition_all_status
+            else statuses[scope.primary],
+            scoped=statuses,
+        )
+        return PanelBatch(primary, zones, links, identified)
+
+    async def read_panel(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        *,
+        capability: DeviceCapability,
+        partition: int,
+        include_zone_assignments: bool = True,
+        wifi: _wifi.WifiMode = "off",
+    ) -> PanelBatch:
+        """Observe assigned HTTPS partitions in one guarded session.
+
+        Use partition_statuses rather than the positional partitions tuple.
+        Missing secondary reports are unavailable, never filled from another
+        target. Caller supplies a freshly verified device and capability.
+        """
+        _wifi.validate_mode(wifi)
+        inventory = panel_inventory(device, capability)
+        if (
+            type(partition) is not int
+            or partition not in inventory.partitions
+            or not (capability.partition_status or capability.partition_all_status)
+            or device.is_rest is not True
+            or not valid_panel_code(panel_code)
+        ):
+            raise ArmMERequestError("Unavailable HTTPS panel scope")
+        limit = _assignments.assignment_limit(
+            device,
+            capability,
+            partition,
+            panel_code,
+            requested=include_zone_assignments,
+        )
+        numbers = (partition, *(n for n in inventory.partitions if n != partition))
+        async with self._lock:
+            async with self._panel(device, panel_code) as info:
+                scope = _ReadScope(
+                    device, panel_code, new_session_id(), capability, partition
+                )
+                statuses = await self._batch_status(scope, numbers)
+                batch = await self._batch_links(scope, statuses, limit)
+                com, cached = await self._communicator(device, scope.sid)
+                probe = await self._wifi_diagnostics(device, scope.sid, wifi)
+            if com is not None and not cached and self._interval:
+                self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
+            snapshot = replace(
+                batch.primary,
+                signal_sim1=info.ss1,
+                signal_sim2=info.ss2,
+                communicator=com,
+                communicator_cached=cached,
+                wifi=probe.wifi,
+                wifi_report=probe.report,
+                health=PanelHealth.from_session(info, com),
+                sigfox_enabled=info.sigfox_enabled
+                if isinstance(info.sigfox_enabled, bool)
+                else None,
+            )
+            return replace(batch, primary=snapshot)
 
     async def read_snapshot(
         self,

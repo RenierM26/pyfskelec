@@ -135,6 +135,7 @@ class PartitionCommand:
     mode: PartitionMode
     stay_id: int = 1
     allow_single_stay: bool = field(default=False, kw_only=True)
+    allow_single_arm: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.mode not in _ACTIONS:
@@ -148,10 +149,15 @@ class PartitionCommand:
         ):
             raise ValueError("allow_single_stay is a boolean for Stay profile 1 only")
 
+        if type(self.allow_single_arm) is not bool or (
+            self.allow_single_arm and (self.mode == "disarm" or self.allow_single_stay)
+        ):
+            raise ValueError("Use one single-status arming opt-in, never disarm")
+
     def uses_single(self, cap: DeviceCapability) -> bool:
         """Never fall back from a failed bulk request to a second status route."""
         return (
-            self.allow_single_stay
+            (self.allow_single_stay or self.allow_single_arm)
             and cap.partition_status
             and not cap.partition_all_status
         )
@@ -196,7 +202,7 @@ class PartitionCommand:
             self._validate_modes(row, status, cap)
             state = status.alarm_state_for(cap)
             if single:
-                self._check_single_stay(status, state, before_write=before_write)
+                self._check_single_arm(status, state, before_write=before_write)
             if self._matches(status, state):
                 return status
             if before_write:
@@ -204,9 +210,8 @@ class PartitionCommand:
             return None
         raise ArmMERequestError("Invalid partition status")
 
-    @staticmethod
-    def _check_single_stay(
-        status: PartitionStatus, state: AlarmState, *, before_write: bool
+    def _check_single_arm(
+        self, status: PartitionStatus, state: AlarmState, *, before_write: bool
     ) -> None:
         # Missing optional flags must not be mistaken for a ready partition.
         if (
@@ -215,16 +220,21 @@ class PartitionCommand:
             or status.reset_required is not False
             or status.arm_failed is not False
             or state
-            not in (AlarmState.DISARMED, AlarmState.ARMING, AlarmState.ARMED_STAY)
-            or status.away_armed
-            or status.sleep_armed
-            or status.active_stay_profiles - {1}
+            in (AlarmState.UNKNOWN, AlarmState.TRIGGERED, AlarmState.ARM_FAILED)
+            or (status.away_armed and self.mode != "away")
+            or (status.sleep_armed and self.mode != "sleep")
+            or (
+                status.active_stay_profiles
+                and (
+                    self.mode != "stay" or status.active_stay_profiles != {self.stay_id}
+                )
+            )
         ):
             if before_write:
                 raise PartitionStateRejectedError(
-                    "Cannot verify safe Stay state", status
+                    "Cannot verify safe arm state", status
                 )
-            raise ArmMERequestError("Cannot confirm Stay state")
+            raise ArmMERequestError("Cannot confirm arm state")
 
     def _validate_modes(
         self, row: dict[str, object], status: PartitionStatus, cap: DeviceCapability
@@ -358,7 +368,7 @@ class Verification:
 
     @property
     def single(self) -> bool:
-        """Whether this is the opt-in single-partition Stay check."""
+        """Whether this is the opt-in single-partition arm check."""
         return isinstance(self.command, PartitionCommand) and self.command.uses_single(
             self.capability
         )
