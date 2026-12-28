@@ -153,6 +153,15 @@ class PartitionView:
         return None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _ZoneIndex:
+    """Link evidence only. Grants and live activity are never cached here."""
+
+    assignments: dict[int, ZoneAssignments | None]
+    identified: dict[int, frozenset[int]]
+    by_zone: dict[int, tuple[int, ...]]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PanelView(PanelBatch):
     """A scoped batch with metadata, also usable with individual legacy reads.
@@ -167,6 +176,37 @@ class PanelView(PanelBatch):
     extra_statuses: Mapping[int, PartitionStatus] = field(
         default_factory=dict, repr=False
     )
+
+    _zone_index: _ZoneIndex | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
+
+    def _confirmed_links(self, inventory: PanelInventory) -> _ZoneIndex:
+        # Both maps are public for compatibility. Their values are immutable;
+        # a shallow snapshot also detects a replaced or removed row in place.
+        index = self._zone_index
+        if (
+            index is not None
+            and index.assignments == self.assignments
+            and index.identified == self.identified_zones
+        ):
+            return index
+        primary = self.primary.partition
+        members: dict[int, list[int]] = {}
+        for n in (primary, *(n for n in inventory.partitions if n != primary)):
+            links = self.assignments.get(n)
+            if links is None or links.partition != n:
+                continue
+            for zone in self.identified_zones.get(n, frozenset()) & links.included:
+                if 1 <= zone <= links.zone_count:
+                    members.setdefault(zone, []).append(n)
+        index = _ZoneIndex(
+            self.assignments.copy(),
+            self.identified_zones.copy(),
+            {zone: tuple(targets) for zone, targets in members.items()},
+        )
+        object.__setattr__(self, "_zone_index", index)
+        return index
 
     def visible_partition(self, number: int) -> bool:
         """A bulk response cannot expand the current account's scope."""
@@ -204,9 +244,9 @@ class PanelView(PanelBatch):
         target = self.primary.partition if partition is None else partition
         links = self.assignments.get(target)
         if (
-            not self.visible_partition(target)
-            or links is None
+            links is None
             or links.partition != target
+            or not self.visible_partition(target)
             or type(number) is not int
             or not 1 <= number <= links.zone_count
         ):
@@ -215,15 +255,16 @@ class PanelView(PanelBatch):
 
     def zone_partitions(self, number: int) -> tuple[int, ...]:
         """Require both explicit identity and positive membership, primary first."""
-        if self.inventory is None or type(number) is not int:
+        if (
+            self.inventory is None
+            or not self.capability.zone_partition_status
+            or not self.assignments
+            or not self.identified_zones
+            or type(number) is not int
+        ):
             return ()
-        primary = self.primary.partition
-        return tuple(
-            n
-            for n in (primary, *(n for n in self.inventory.partitions if n != primary))
-            if number in self.identified_zones.get(n, ())
-            and self.zone_membership(number, n) is True
-        )
+        candidates = self._confirmed_links(self.inventory).by_zone.get(number, ())
+        return tuple(n for n in candidates if self.visible_partition(n))
 
     def _rows(self, target: int) -> tuple[ZoneStatus, ...]:
         if target == self.primary.partition:
@@ -285,6 +326,8 @@ class PanelView(PanelBatch):
         Never copy activity, or impute an identity to a present anonymous row.
         Supply only IDs from this device's preceding, continuously granted scope.
         """
+        if not previous or not self.assignments:
+            return self
         identified = self.identified_zones.copy()
         for target, ids in previous.items():
             size = len(self._rows(target))

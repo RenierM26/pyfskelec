@@ -202,7 +202,9 @@ each request, not the whole poll. There is no background task or timer.
 - `zone(n, partition=None)` and `zone_membership(n, partition=None)` default
   to the primary. A missing assignment is unknown. With partial access and a
   membership route, only positive links expose activity. `zone_partitions(n)`
-  requires both verified IDs and links, primary first. `with_previous_zone_ids(ids)`
+  indexes verified IDs and positive links per view, primary first. Without
+  assignment support it returns an empty tuple. It rechecks visibility on
+  every call. `with_previous_zone_ids(ids)`
   retains only missing IDs with continuing positive links; never reuse IDs
   from another panel or a revoked grant. It does not copy previous readings.
   `can_bypass(partition, zone)` checks target eligibility only: enforce caller
@@ -369,13 +371,28 @@ the async client. **These can change the state of a real alarm.** Pass an
 enabled REST device from discovery and an ASCII digit string for the code.
 Keep leading zeros. Neither method uses MQTT.
 
-- `set_partition_mode(device, panel_code, *, mode, partition=1, stay_id=1, allow_single_stay=False)`
+- `set_partition_mode(device, panel_code, *, mode, partition=1, stay_id=1, allow_single_stay=False, allow_single_arm=False)`
   returns the confirmed `PartitionStatus`. Use `"away"`, `"stay"`, `"sleep"` or
   `"disarm"`. Only stay accepts a non-default profile. There is no automatic
   disarm, reset or bypass to make an arm request succeed.
 - `set_zone_bypass_verified(device, panel_code, *, zone, bypass, partition=1)`
   returns the confirmed `ZoneStatus`. Use `True` to bypass one zone or
   `False` to remove its bypass. This is not a toggle.
+
+Both **async** methods also accept `approve_target=None`. Pass a synchronous
+`Callable[[ControlTarget], bool]` for a fresh account check before Open.
+The SDK fetches capabilities once, resolves one matching device from the
+listing and verifies its properties under the same lock as the command.
+A missing, ambiguous or changed identity raises `PanelIdentityError`.
+The callback sees a detached `ControlTarget` (import from `pyfskelec`) with
+`device`, `capability` and `names`. Check the application's bound identity,
+labels and local policy here. Do not block or re-enter the client. Only
+literal `True` allows processing to continue; rejection raises
+`CommandRejectedError`, and callback exceptions propagate before Open.
+Approval cannot override the current grant or command checks. Neither
+approval nor capabilities are cached for later commands. Omitting the
+callback retains the supplied device's grants without an additional
+listing or properties request.
 
 Each call fetches current capabilities, checks the operation, status support
 and one-based bounds, then opens a panel session.

@@ -263,3 +263,33 @@ def test_scan_trace() -> None:
                 assert response.status == 503 and calls == [True]
 
     asyncio.run(check())
+
+
+def test_confirmed_links_refresh_on_change() -> None:
+    """Neither new labels nor cached links can grant access or mask a move."""
+    view = _view()
+    before = replace(view)
+    assert view.zone_partitions(1) == (7, 2)
+    assert view.zone_partitions(True) == ()
+    assert before == view and repr(before) == repr(view)
+    view.identified_zones.pop(7)
+    assert view.zone_partitions(1) == (2,)
+    view.assignments[2] = _LINKS  # Response for the wrong partition.
+    assert not view.zone_partitions(1)
+    view.assignments[2] = replace(_LINKS, partition=2)
+    assert view.zone_partitions(1) == (2,)
+    restricted = replace(
+        view, device=replace(_DEVICE, partition_access=_DEVICE.partition_access.copy())
+    )
+    assert restricted.zone_partitions(1) == (2,)
+    restricted.device.partition_access.pop(0)
+    assert not restricted.zone_partitions(1)
+
+
+def test_no_links_without_assignment_support() -> None:
+    """Stale evidence from a previously supported route cannot join feeds."""
+    view = replace(_view(), capability=replace(_CAP, zone_partition_status=False))
+    assert view.zone_partitions(1) == ()
+    empty = replace(_view(), assignments={})
+    assert empty.with_previous_zone_ids(view.identified_zones) is empty
+    assert not empty.zone_partitions(1)

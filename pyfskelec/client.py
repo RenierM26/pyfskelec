@@ -26,7 +26,7 @@ import uuid
 
 import requests
 
-from . import _assignments, _wifi
+from . import _assignments, _sync_transport, _wifi
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -342,36 +342,13 @@ class ArmMEClient:
         return response
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
-        try:
-            return self.s.request(
-                method, self._url(path), timeout=self.timeout, **kwargs
-            )
-        except requests.RequestException as err:
-            endpoint = _panel_endpoint(path)
-            if endpoint is None:
-                raise
-            # Requests explicitly guarantees ConnectTimeout is safe to retry.
-            # A generic ConnectionError can also mean the reply was lost.
-            unsent = (
-                method == "POST"
-                and path == _OPEN_CONNECTION
-                and kwargs.get("allow_redirects") is False
-                and isinstance(err, requests.ConnectTimeout)
-            )
-        if unsent:
-            raise PanelOpenNotSentError("Panel Open could not connect")
-        # Requests exceptions can contain the original URL. Do not chain them.
-        raise ArmMERequestError(f"{method.upper()} {endpoint} -> transport error")
+        return _sync_transport.send(
+            self.s, method, path, self._url(path), self.timeout, kwargs
+        )
 
-    @staticmethod
-    def _decode_json(response: requests.Response, path: str) -> Any:
-        try:
-            return response.json()
-        except (ValueError, RecursionError):
-            endpoint = _panel_endpoint(path)
-            if endpoint is None:
-                raise
-        raise ArmMERequestError(f"{endpoint} returned invalid JSON")
+    _decode_json = staticmethod(_sync_transport.decode_json)
+    _ensure_status = staticmethod(_sync_transport.ensure_status)
+    _format_error_detail = staticmethod(_sync_transport.format_error_detail)
 
     def get(self, path: str, **kwargs: Any) -> requests.Response:
         """Issue a GET request using the authenticated session."""
@@ -399,45 +376,6 @@ class ArmMEClient:
         headers = {"Content-Type": "application/json", **headers}
         response = self.post(path, json=payload, headers=headers, **kwargs)
         return self._decode_json(response, path)
-
-    def _ensure_status(
-        self,
-        response: requests.Response,
-        method: str,
-        path: str,
-    ) -> None:
-        """Ensure the response status is 200; raise on error."""
-        if response.status_code == 200:
-            return
-
-        status = (
-            "409 Conflict" if response.status_code == 409 else str(response.status_code)
-        )
-        endpoint = _panel_endpoint(path)
-        if endpoint is not None:
-            # The path and error body may contain private panel details.
-            raise ArmMERequestError(f"{method.upper()} {endpoint} -> {status}")
-
-        detail = self._format_error_detail(response)
-        raise ArmMERequestError(f"{method.upper()} {path} -> {status}: {detail}")
-
-    @staticmethod
-    def _format_error_detail(response: requests.Response) -> str:
-        """Extract a human-readable error description from a response."""
-        try:
-            payload = response.json()
-        except ValueError:
-            text = response.text.strip()
-            return text or "<empty response>"
-
-        if isinstance(payload, dict):
-            for key in ("Message", "message", "error_description", "error", "detail"):
-                value = payload.get(key)
-                if value:
-                    return str(value)
-            return json.dumps(payload, ensure_ascii=False)
-
-        return json.dumps(payload, ensure_ascii=False)
 
     # ---------- Domain: devices & config ----------
 

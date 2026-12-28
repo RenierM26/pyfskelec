@@ -166,6 +166,13 @@ panel without dropping alarm states. Omit the argument to read zones for
 every reporting partition. See [the async API](docs/api-reference.md#async-https-monitoring)
 for selecting additional sources.
 
+When a consumer must recheck account grants and panel identity before
+each command, the async client accepts a synchronous `approve_target`
+callback. It receives fresh metadata under the command lock, not a code
+or token. This avoids a second capability request. The SDK still checks
+the grant and command, reads before writing and verifies the result.
+See [verified controls](docs/api-reference.md#verified-https-controls).
+
 Both verified clients accept `allow_single_arm=True` on
 `set_partition_mode` to allow advertised Away, Sleep and numbered Stay
 on individual-status panels. Preflight and read-back must explicitly

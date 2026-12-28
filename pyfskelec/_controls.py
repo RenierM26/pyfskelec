@@ -26,6 +26,7 @@ from .exceptions import (
 from .models import (
     AlarmState,
     DeviceCapability,
+    DeviceConfigNames,
     DeviceSummary,
     OperationResult,
     PartitionStatus,
@@ -129,8 +130,17 @@ def bypass_blocked_reason(cap: DeviceCapability) -> str | None:
     return None
 
 
-def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
-    """Refuse to infer a writable transport or a partition from missing data."""
+@dataclass(frozen=True, slots=True)
+class ControlTarget:
+    """Fresh, transaction-local metadata for a synchronous approval decision."""
+
+    device: DeviceSummary = field(repr=False)
+    capability: DeviceCapability = field(repr=False)
+    names: DeviceConfigNames = field(repr=False)
+
+
+def validate_control_request(device: DeviceSummary, code: str, partition: int) -> None:
+    """Check routing and input before refreshing the account's current grants."""
     if any(
         type(n) is not int or n < 1
         for n in (device.device_id, device.device_type_id, partition)
@@ -142,6 +152,11 @@ def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
         raise ValueError("panel_code must be a string of digits")
     if _device_blocked_reason(device) is not None:
         raise CommandRejectedError("Controls require an enabled HTTPS device")
+
+
+def validate_target(device: DeviceSummary, code: str, partition: int) -> None:
+    """Refuse to infer a writable transport or a partition from missing data."""
+    validate_control_request(device, code, partition)
     if not device.has_partition_access(partition):
         raise CommandRejectedError("Partition is not in the account's access list")
 

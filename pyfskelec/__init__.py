@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ._controls import (
+    ControlTarget,
     PartitionMode,
     bypass_blocked_reason,
     control_blocked_reason,
@@ -72,6 +73,7 @@ __all__ = [
     "CommandRejectedError",
     "CommandUnconfirmedError",
     "CompanyInfo",
+    "ControlTarget",
     "DeviceCapability",
     "DeviceConfigNames",
     "DeviceNotificationSubscriptions",
