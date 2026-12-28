@@ -29,6 +29,7 @@ _CLOSE_CONNECTION = "/api/DeviceConnection/Close"
 _PARTITION_STATUS = "/api/AlarmSystem/PartitionStatusAll"
 _SINGLE_PARTITION_STATUS = "/api/AlarmSystem/PartitionStatus"
 _ZONE_STATUS = "/api/AlarmSystem/ZoneStatus"
+_ZONE_PARTITION_STATUS = "/api/AlarmSystem/ZonePartitionStatus"
 _COM_STATUS = "/api/AlarmSystem/ComStatus"
 _ZONE_BYPASS = "/api/AlarmSystem/ZoneBypass"
 _AWAY_ARM = "/api/AlarmSystem/AwayArm"
@@ -42,6 +43,7 @@ _PANEL_PRIVATE_ENDPOINTS = (
     _PARTITION_STATUS,
     _SINGLE_PARTITION_STATUS,
     _ZONE_STATUS,
+    _ZONE_PARTITION_STATUS,
     _COM_STATUS,
     _ZONE_BYPASS,
     _AWAY_ARM,

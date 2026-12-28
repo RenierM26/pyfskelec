@@ -151,8 +151,13 @@ with synthetic responses. The realtime-properties shape was also verified
 against one panel without opening a panel session. Neither check establishes
 support on all panels or firmware versions.
 
-`PanelOutputStatus` and `ZonePartitionStatus` were not advertised by the
-tested panel and are not exposed by the library. Before adding those reads,
-verify support and response shapes using redacted fixtures from panels that
-advertise them. Remove account details, session IDs, device identifiers,
-and panel codes before sharing a fixture.
+The tested panel did not advertise `PanelOutputStatus` (not exposed)
+or `ZonePartitionStatus`. For panels advertising the latter, request
+[zone assignments](api-reference.md#zone-membership) during setup or
+access refresh, not every poll. Recheck after device or access changes.
+Preserve the original zone numbers and any shared memberships. Do not
+infer links from matching activity or drop zones on an unknown result.
+This optional route is based on the ArmME Android 5.2.9 client and
+synthetic replies; device-specific behavior still needs confirmation.
+Remove account details, session IDs, device identifiers and panel codes
+before sharing a fixture.

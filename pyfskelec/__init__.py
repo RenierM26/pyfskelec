@@ -40,6 +40,7 @@ from .models import (
     PartitionStatus,
     PingResult,
     TokenBundle,
+    ZoneAssignments,
     ZoneStatus,
 )
 
@@ -81,6 +82,7 @@ __all__ = [
     "WifiMode",
     "WifiOutcome",
     "WifiReport",
+    "ZoneAssignments",
     "ZoneStatus",
     "bypass_blocked_reason",
     "control_blocked_reason",

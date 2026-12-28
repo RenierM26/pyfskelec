@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Read optional HTTPS zone assignments in an existing snapshot session.
+  Keep explicit membership separate from activity and preserve one-based
+  zone numbers, unknown links and confirmed empty partitions.
+
 - Optionally observe Settings, Wifi, Request and WTT over ArmME MQTT.
   Receive only selected, redacted diagnostics through a callback. This
   does not send setting, scan or control requests or change startup rules.

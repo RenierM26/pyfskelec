@@ -970,6 +970,30 @@ class PanelHealth:
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ZoneAssignments:
+    """Membership by original zone number, independent of zone activity.
+
+    Two empty sets represent the panel's explicit empty-partition marker.
+    Otherwise a missing zone is unknown, not an implicit exclusion.
+    """
+
+    partition: int
+    zone_count: int
+    included: frozenset[int] = field(repr=False)
+    excluded: frozenset[int] = field(repr=False)
+
+    def contains(self, zone: int) -> bool | None:
+        """Return True, False or None for an assigned, excluded or unknown zone."""
+        if type(zone) is not int or not 1 <= zone <= self.zone_count:
+            raise ValueError("Zone outside advertised range")
+        if zone in self.included:
+            return True
+        if zone in self.excluded or not (self.included or self.excluded):
+            return False
+        return None
+
+
 class _PartitionView:
     """Common accessors for the selected one-based partition of an HTTP snapshot."""
 
@@ -1022,6 +1046,7 @@ class PanelSnapshot(_PartitionView):
     health: PanelHealth = field(default_factory=PanelHealth)
     wifi_report: WifiReport = field(default_factory=WifiReport)
     single_partition: PartitionStatus | None = None
+    zone_assignments: ZoneAssignments | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
