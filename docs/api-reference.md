@@ -177,7 +177,7 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_panel(device, panel_code, *, capability, partition, include_zone_assignments=True, zone_partitions=None, wifi="off")`
+- Await `read_panel(device, panel_code, *, capability, partition, names=None, include_zone_assignments=True, zone_partitions=None, wifi="off")`
   to read all assigned alarm states in one guarded session. Use
   `batch.primary.partition_statuses` for observed states by original number.
   A failed login during a partition or zone read ends the batch without a
@@ -191,6 +191,32 @@ each request, not the whole poll. There is no background task or timer.
   have no entries in `extra_zones`, `identified_zones` or `assignments`;
   this is not evidence of exclusion. `include_zone_assignments=False`
   skips membership checks only.
+- The result is a `PanelView`, a subclass of `PanelBatch`. Pass verified
+  `names` for custom Stay labels. `partition(n)` is `None` if absent or
+  unassigned; otherwise it exposes `status`, `alarm_state`, `supported_modes`,
+  `stay_profiles` (number, name, nullable active flag) and `active_stay_profiles`
+  (sorted numbers, empty for known clear, `None` for incomplete and no positives).
+  `supported_modes(device, capability, n)` checks grants, route and capability
+  independently of observations. Individual status never advertises disarm;
+  arming still requires explicit opt-in. Neither lookup authorizes a command.
+- `zone(n, partition=None)` and `zone_membership(n, partition=None)` default
+  to the primary. A missing assignment is unknown. With partial access and a
+  membership route, only positive links expose activity. `zone_partitions(n)`
+  requires both verified IDs and links, primary first. `with_previous_zone_ids(ids)`
+  retains only missing IDs with continuing positive links; never reuse IDs
+  from another panel or a revoked grant. It does not copy previous readings.
+  `can_bypass(partition, zone)` checks target eligibility only: enforce caller
+  policy and require a fresh row before invoking a verified command.
+- `resolve_panel_metadata(device, properties)` returns a device and labels.
+  Inconsistent IDs or serials raise `PanelIdentityError` by default. For
+  legacy listings, `verify_id=False` ignores unrelated labels;
+  `numeric_fallback=True` permits an unrelated ID only with a blank properties
+  serial. Neither bypasses conflicting serials. `capability.matches_device(device)`
+  checks the device type. These functions perform no requests.
+- `wifi_scan_trace(on_scan)` from `pyfskelec.async_client` is an aiohttp
+  trace config for a dedicated session. The zero-argument callback fires when
+  scan POST headers are sent, even if a later operation fails. It does not
+  fire for a skipped scan. Scheduling and throttling remain with the caller.
 - Await `read_snapshot(device, panel_code, *, partition=1, wifi="off", capability=None, include_zone_assignments=False)` with a string
   of ASCII digits, keeping leading zeros. Each poll opens a panel session,
   reads partition status and the selected partition's zones, optionally reads

@@ -1840,3 +1840,52 @@ async def test_cancel_selected_zone(monkeypatch: pytest.MonkeyPatch) -> None:
             "Close",
         ]
         cloud.resume.set()
+
+
+@_run
+async def test_read_panel_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The async result is directly usable without a second metadata or status read."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [
+                {
+                    "Partition": n,
+                    "Alarmed": False,
+                    "AwayArmed": False,
+                    "StayArmed3": n == 7,
+                }
+                for n in range(1, 9)
+            ]
+        ]
+        cloud.replies["ZoneStatus"] = [
+            [{"ZoneId": 1, "IsActive": True, "Bypassed": False}]
+        ]
+        cloud.replies["ZonePartitionStatus"] = [[{"Zone": 1, "IsInPartition": True}]]
+        panel = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            partition=7,
+            capability=_inventory_cap(),
+            zone_partitions=(7,),
+            names=DeviceConfigNames.from_json_string(
+                '{"ButtonNames":{"StayArm3":"Garden"}}'
+            ),
+        )
+        partition = panel.partition(7)
+        assert partition and partition.stay_profiles[2].name == "Garden"
+        assert partition.active_stay_profiles == (3,) and partition.supported_modes == {
+            "stay"
+        }
+        assert panel.partition(2) and not panel.partition(1)
+        assert (
+            panel.zone_partitions(1) == (7,) and panel.zone(1) and not panel.zone(1, 2)
+        )
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ComStatus",
+            "Close",
+        ]

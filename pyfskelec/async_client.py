@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import json
 import math
 from time import monotonic
+from types import SimpleNamespace
 from typing import Any
 
 from . import _assignments, _wifi
@@ -73,6 +74,7 @@ from .models import (
     ApiFailure,
     ComStatus,
     DeviceCapability,
+    DeviceConfigNames,
     DeviceOpenInfo,
     DeviceProperties,
     DeviceRealtimeProperties,
@@ -82,8 +84,8 @@ from .models import (
     TokenBundle,
     ZoneAssignments,
     ZoneStatus,
-    _PartitionView,
 )
+from .panel import MonitoringSnapshot, PanelBatch, PanelView
 
 try:
     import aiohttp
@@ -98,8 +100,30 @@ __all__ = [
     "PanelBatch",
     "PanelOpenNotSentError",
     "PanelSessionError",
+    "PanelView",
+    "wifi_scan_trace",
 ]
 _CLOSE_DELAYS = (1, 2, 4, 8)
+
+
+def wifi_scan_trace(on_scan: Callable[[], None]) -> aiohttp.TraceConfig:
+    """Observe a dispatched scan on a borrowed session, not just a request for one.
+
+    Install when constructing the session. No URL, credentials or payload
+    are passed to the callback. A later timeout does not undo dispatch.
+    """
+
+    async def sent(
+        _session: aiohttp.ClientSession,
+        _context: SimpleNamespace,
+        params: aiohttp.TraceRequestHeadersSentParams,
+    ) -> None:
+        if params.method == "POST" and params.url.path == _wifi.SCAN:
+            on_scan()
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_headers_sent.append(sent)
+    return trace
 
 
 class _TransportError(ArmMERequestError):
@@ -125,56 +149,6 @@ def _transport_error(error: BaseException) -> type[_TransportError]:
 
 class _CloseNotSent(ArmMERequestError):
     """A transient failure acquiring a connection, before sending Close."""
-
-
-@dataclass(frozen=True)
-class MonitoringSnapshot(_PartitionView):
-    """Compare reported values, not session IDs or the time of each poll."""
-
-    device_id: int = field(repr=False)
-    partition: int
-    partitions: tuple[PartitionStatus, ...]
-    zones: tuple[ZoneStatus, ...]
-    signal_sim1: float | None
-    signal_sim2: float | None
-    communicator: ComStatus | None
-    communicator_cached: bool = field(compare=False)
-    wifi: _wifi.WifiDiagnostics | None = None
-    sigfox_enabled: bool | None = None
-    health: PanelHealth = field(default_factory=PanelHealth)
-    wifi_report: _wifi.WifiReport = field(default_factory=_wifi.WifiReport)
-    single_partition: PartitionStatus | None = None
-    zone_assignments: ZoneAssignments | None = field(default=None, repr=False)
-    # A scoped batch never exposes unauthorized bulk rows through the raw tuple.
-    scoped: dict[int, PartitionStatus] | None = field(default=None, repr=False)
-
-    @property
-    def partition_statuses(self) -> dict[int, PartitionStatus]:
-        """Return observed, authorized rows keyed by original partition ID."""
-        return (
-            self.scoped.copy()
-            if self.scoped is not None
-            else super().partition_statuses
-        )
-
-    @property
-    def selected_partition(self) -> PartitionStatus | None:
-        """Keep gaps in a scoped bulk response."""
-        return (
-            self.scoped.get(self.partition)
-            if self.scoped is not None
-            else super().selected_partition
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class PanelBatch:
-    """Single-session HTTPS observations; no guessed zone associations."""
-
-    primary: MonitoringSnapshot
-    extra_zones: dict[int, tuple[ZoneStatus, ...]] = field(repr=False)
-    assignments: dict[int, ZoneAssignments | None] = field(repr=False)
-    identified_zones: dict[int, frozenset[int]] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -789,13 +763,15 @@ class AsyncArmMEClient:
         *,
         capability: DeviceCapability,
         partition: int,
+        names: DeviceConfigNames | None = None,
         include_zone_assignments: bool = True,
         zone_partitions: tuple[int, ...] | None = None,
         wifi: _wifi.WifiMode = "off",
-    ) -> PanelBatch:
+    ) -> PanelView:
         """Observe assigned HTTPS partitions in one guarded session.
 
-        Use partition_statuses rather than the positional partitions tuple.
+        Use partition(number) for a scoped view or primary.partition_statuses
+        for observed rows. Optional verified names label Stay profiles.
         Missing secondary reports are unavailable, never filled from another
         target. Caller supplies a freshly verified device and capability.
 
@@ -804,7 +780,7 @@ class AsyncArmMEClient:
         status and membership requests, without filtering alarm states.
         """
         _wifi.validate_mode(wifi)
-        inventory = panel_inventory(device, capability)
+        inventory = panel_inventory(device, capability, names)
         if (
             type(partition) is not int
             or partition not in inventory.partitions
@@ -856,7 +832,15 @@ class AsyncArmMEClient:
                 if isinstance(info.sigfox_enabled, bool)
                 else None,
             )
-            return replace(batch, primary=snapshot)
+            return PanelView(
+                snapshot,
+                batch.extra_zones,
+                batch.assignments,
+                batch.identified_zones,
+                device=device,
+                capability=capability,
+                inventory=inventory,
+            )
 
     async def read_snapshot(
         self,

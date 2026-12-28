@@ -70,7 +70,7 @@ def control_blocked_reason(
     """
     if reason := _device_blocked_reason(device):
         return reason
-    if cap.device_type_id != device.device_type_id:
+    if not cap.matches_device(device):
         return "device_type_mismatch"
     if cap.rest_api is False:
         return "rest_api_disabled"
@@ -82,6 +82,39 @@ def control_blocked_reason(
         None
         if device.has_partition_access(partition)
         else "partition_not_in_access_list"
+    )
+
+
+def _advertised(cap: DeviceCapability, mode: PartitionMode, stay_id: int) -> bool:
+    match mode:
+        case "away":
+            return cap.away_arm
+        case "stay":
+            return cap.supports_stay(stay_id)
+        case "sleep":
+            return cap.sleep_arm
+        case "disarm":
+            return cap.disarm
+
+
+def supported_modes(
+    device: DeviceSummary, cap: DeviceCapability, partition: int
+) -> frozenset[PartitionMode]:
+    """Return addressable HTTPS modes, not authorization to send a command.
+
+    Individual reads support opt-in arming only. The command path still
+    requires explicit opt-in, current capabilities and verified read-back.
+    """
+    if control_blocked_reason(device, cap, partition) is not None:
+        return frozenset()
+    modes: tuple[PartitionMode, ...] = ("away", "stay", "sleep", "disarm")
+    return frozenset(
+        mode
+        for mode in modes
+        if _advertised(cap, mode, 1)
+        and (
+            cap.partition_all_status or (cap.single_partition_only and mode != "disarm")
+        )
     )
 
 
@@ -157,19 +190,11 @@ class PartitionCommand:
     def uses_single(self, cap: DeviceCapability) -> bool:
         """Never fall back from a failed bulk request to a second status route."""
         return (
-            (self.allow_single_stay or self.allow_single_arm)
-            and cap.partition_status
-            and not cap.partition_all_status
-        )
+            self.allow_single_stay or self.allow_single_arm
+        ) and cap.single_partition_only
 
     def supported(self, cap: DeviceCapability) -> bool:
-        available = {
-            "away": cap.away_arm,
-            "stay": cap.stay_arm and self.stay_id <= cap.stay_arms,
-            "sleep": cap.sleep_arm,
-            "disarm": cap.disarm,
-        }
-        return available[self.mode] and (
+        return _advertised(cap, self.mode, self.stay_id) and (
             cap.partition_all_status or self.uses_single(cap)
         )
 

@@ -123,6 +123,18 @@ class DeviceSummary:
     panel_type_id: int | None
     panel_type_name: str | None
 
+    @property
+    def https_eligible(self) -> bool:
+        """Allow discovery of legacy devices without inferring write permission."""
+        return (
+            self.enabled is True
+            and type(self.device_id) is int
+            and self.device_id > 0
+            and type(self.device_type_id) is int
+            and self.device_type_id > 0
+            and self.is_rest is not False
+        )
+
     def has_partition_access(self, partition: int) -> bool:
         """Check account scope only, not device limits or authorization for an action.
 
@@ -296,6 +308,31 @@ class DeviceCapability:
     com_status: bool
     com_output_set: bool
     is_premium: bool
+
+    def matches_device(self, device: DeviceSummary) -> bool:
+        """Check the type binding, not account access or permission to control."""
+        return (
+            type(self.device_type_id) is int
+            and self.device_type_id > 0
+            and self.device_type_id == device.device_type_id
+        )
+
+    def visible_partition(self, device: DeviceSummary, number: int) -> bool:
+        """Limit reported rows to the device's grants and known capacity."""
+        return (
+            self.matches_device(device)
+            and device.has_partition_access(number)
+            and (not self.partitions or number <= self.partitions)
+        )
+
+    @property
+    def single_partition_only(self) -> bool:
+        """Use the individual route only if bulk status is not supported."""
+        return self.partition_status and not self.partition_all_status
+
+    def supports_stay(self, number: int) -> bool:
+        """A Stay command requires an advertised, numbered profile."""
+        return self.stay_arm and type(number) is int and 1 <= number <= self.stay_arms
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> DeviceCapability:
