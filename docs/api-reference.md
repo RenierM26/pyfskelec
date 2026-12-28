@@ -401,6 +401,22 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   sufficient. Communicator-only mode waits for a recognized communicator
   value. Retained, malformed and unchanged state messages are ignored.
   This is a stream of changes, not a complete inventory or an event log.
+- **Startup diagnostics.** The first update on each connection includes
+  `update.startup` (an `ArmMEMqttStartup`); subsequent updates have
+  `startup=None`. If the first state times out, catch
+  `pyfskelec.mqtt.ArmMEMqttInitialTimeout` (an `ArmMERequestError`) and
+  inspect `exc.startup` instead. No identifiers, payloads or topics are
+  included. The summary covers startup only:
+  - `connack_accepted` and `suback_accepted` record a successful connection
+    and a matching acknowledgement granting all requested subscriptions.
+  - `info_request_queued` indicates local acceptance by the MQTT client,
+    not confirmation from the broker or communicator.
+  - `messages_received` counts message callbacks. `messages_decoded` counts
+    callbacks yielding usable snapshots; `messages_ignored` counts the rest,
+    including changes that are insufficient for an initial panel snapshot.
+  - `messages_retained` and `messages_before_request` count frames marked
+    retained and frames seen before the initial requests were queued.
+    The same message may be counted in both.
 - **Failures.** `timeout` applies separately to the socket connection, the
   first state and each renewal reply. A rejected connection, subscription
   or panel session, a failed request, or timeout raises `ArmMERequestError`

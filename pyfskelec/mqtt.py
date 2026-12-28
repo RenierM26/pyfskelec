@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import closing, suppress
 from copy import deepcopy
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 import json
 import secrets
 import ssl
@@ -17,6 +17,7 @@ from time import monotonic
 from ._armme_mqtt import (
     ArmMEFeed,
     ArmMEMqttSnapshot,
+    ArmMEMqttStartup,
     ArmMEMqttUpdate,
     MqttCommunicatorStatus,
     MqttPartitionStatus,
@@ -36,7 +37,9 @@ except ModuleNotFoundError as error:
     raise ImportError("Install pyfskelec[mqtt] to use the MQTT subscriber") from None
 
 __all__ = [
+    "ArmMEMqttInitialTimeout",
     "ArmMEMqttSnapshot",
+    "ArmMEMqttStartup",
     "ArmMEMqttUpdate",
     "MqttBroker",
     "MqttCommunicatorStatus",
@@ -49,6 +52,18 @@ __all__ = [
 
 _LOOP_INTERVAL = 0.25
 _PANEL_RENEW_AFTER = 170.0  # ArmME 5.2.9 checkMQTTPanelConnectionLifeCycle
+
+
+_INITIAL_TIMEOUT = "Timed out waiting for the initial MQTT panel state"
+
+
+class ArmMEMqttInitialTimeout(ArmMERequestError):
+    """No initial state before the deadline; no topic or payload in startup."""
+
+    def __init__(self, startup: ArmMEMqttStartup) -> None:
+        """Preserve the existing failure message for callers matching it."""
+        super().__init__(_INITIAL_TIMEOUT)
+        self.startup = startup
 
 
 @dataclass(frozen=True)
@@ -75,6 +90,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
     ready: bool = False
     error: str | None = None
     latest: State | None = None
+    startup: ArmMEMqttStartup | None = None
 
     def connected(
         self,
@@ -87,6 +103,8 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
         if reason.is_failure:
             self.error = "MQTT broker rejected the connection"
             return
+        if self.startup is not None:
+            self.startup = replace(self.startup, connack_accepted=True)
         rc, self.mid = client.subscribe([(topic, self.qos) for topic in self.topics])
         if rc != mqtt.MQTT_ERR_SUCCESS or self.mid is None:
             self.error = "MQTT subscription could not be requested"
@@ -107,13 +125,24 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             self.error = "MQTT broker did not accept all requested topics"
             return
         self.ready = True
+        if self.startup is not None:
+            self.startup = replace(self.startup, suback_accepted=True)
 
     def message(
         self, _client: mqtt.Client, _userdata: object, message: mqtt.MQTTMessage
     ) -> None:
+        before_request = self.session is not None and not self.session.started
+        if (report := self.startup) is not None:
+            self.startup = replace(
+                report,
+                messages_received=report.messages_received + 1,
+                messages_retained=report.messages_retained + int(bool(message.retain)),
+                messages_before_request=report.messages_before_request
+                + int(before_request),
+            )
         if (
             self.mid is None
-            or (self.session is not None and not self.session.started)
+            or before_request
             or self.error is not None
             or (message.retain and not self.accept_retained)
         ):
@@ -130,6 +159,8 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             return
         # A broker may send a retained message before SUBACK. Buffer the latest
         # state but never expose it until the requested subscription is confirmed.
+        if (report := self.startup) is not None:
+            self.startup = replace(report, messages_decoded=report.messages_decoded + 1)
         self.latest = snapshot
 
 
@@ -198,9 +229,9 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
         if previous is None:
             remaining = deadline - monotonic()
             if remaining <= 0:
-                raise ArmMERequestError(
-                    "Timed out waiting for the initial MQTT panel state"
-                )
+                if subscription.startup is not None:
+                    raise ArmMEMqttInitialTimeout(subscription.startup)
+                raise ArmMERequestError(_INITIAL_TIMEOUT)
             wait = min(wait, remaining)
 
         connected = _poll(client, wait)
@@ -222,6 +253,11 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             subscription.session.service(
                 client, timeout, has_state=previous is not None
             )
+            # The status request has been queued locally, not acknowledged.
+            if (
+                report := subscription.startup
+            ) is not None and not report.info_request_queued:
+                subscription.startup = replace(report, info_request_queued=True)
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
             previous = deepcopy(snapshot)
@@ -414,6 +450,8 @@ def watch_armme_panel(
     panel connection every 170 seconds. Never sends alarm or settings commands.
     Only include_sim_suffix=True retains the last four digits of a reported
     ICCID. These do not establish the active SIM slot.
+    The first update per connection and ArmMEMqttInitialTimeout expose a
+    redacted startup summary. No extra requests are made for diagnostics.
     A network loss after startup yields one unavailable update even if a
     stop is requested during cleanup. A healthy stop ends silently. Opt in
     to reconnect after a delay; failed startup and refusals are never retried.
@@ -437,12 +475,15 @@ def watch_armme_panel(
             include_sim_suffix=include_sim_suffix,
         )
         session = _ArmMESession(feed, panel_code)
-        subscription = _Subscription(feed.topics, feed.decode, qos=0, session=session)
+        subscription = _Subscription(
+            feed.topics, feed.decode, qos=0, session=session, startup=ArmMEMqttStartup()
+        )
         with closing(
             _stream(broker, subscription, stop, timeout, websockets=True)
         ) as stream:
             for snapshot in stream:
                 # Keep caller mutations out of the per-connection delta cache.
-                yield ArmMEMqttUpdate(deepcopy(snapshot))
+                startup, subscription.startup = subscription.startup, None
+                yield ArmMEMqttUpdate(deepcopy(snapshot), startup=startup)
         if reconnect_delay is None or stop.wait(reconnect_delay):
             return

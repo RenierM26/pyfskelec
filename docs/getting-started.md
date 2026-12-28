@@ -107,6 +107,16 @@ panel code is sent over the verified connection to open the panel session
 and renew it every 170 seconds. Pass `panel_code=None` instead to watch only
 the communicator without sending a panel code.
 
+The first update of each connection and `ArmMEMqttInitialTimeout` (an
+`ArmMERequestError`) expose `.startup`. The three flags report a successful
+CONNACK, a matching SUBACK accepting every topic, and the Info request
+being queued by Paho, **not** delivered. `messages_received` counts message
+callbacks; `messages_decoded` counts those producing a usable snapshot.
+`messages_ignored` is the difference, including incomplete, unrecognized or
+unchanged reports. Retained and pre-request counts can overlap. No topics,
+identifiers, message bodies or credentials are included. Later updates
+have `startup=None`. This changes no timeouts, subscriptions or retries.
+
 ```python
 from contextlib import closing
 from getpass import getpass

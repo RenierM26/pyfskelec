@@ -874,3 +874,107 @@ def test_armme_stop_during_refusal(broker_client: Mock) -> None:
     assert stop.is_set()
     broker_client.disconnect.assert_called_once()
     assert broker_client.publish.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("scenario", "ack", "sub", "received", "retained", "early", "decoded"),
+    [
+        ("no_connack", False, False, 0, 0, 0, 0),
+        ("wrong_mid", True, False, 0, 0, 0, 0),
+        ("silent", True, True, 0, 0, 0, 0),
+        ("retained", True, True, 1, 1, 0, 0),
+        ("unrecognized", True, True, 1, 0, 0, 0),
+        ("before_request", True, True, 1, 0, 1, 0),
+        ("success", True, True, 2, 1, 0, 1),
+    ],
+)
+def test_armme_startup_diagnostics(
+    broker_client: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    ack: bool,
+    sub: bool,
+    received: int,
+    retained: int,
+    early: int,
+    decoded: int,
+) -> None:
+    """Only report observed callback milestones, never secrets or topic names."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    steps: list[_MqttStep] = []
+    if ack:
+        steps.append(_step(lambda: _connected(broker_client)))
+        if early:
+            steps.append(_frame(broker_client, b'{"GSS":42}', "Status"))
+        steps.append(
+            _step(lambda: _subscribed(broker_client, count=2, mid=7 if sub else 99))
+        )
+    if retained:
+        steps.append(_frame(broker_client, b'{"GSS":42}', "Status", retained=True))
+    if scenario == "unrecognized":
+        steps.append(_frame(broker_client, b'{"unknown":"private-value"}', "Info"))
+    if decoded:
+        steps.append(_frame(broker_client, b'{"FWV":"private-value"}', "Info"))
+        steps.append(_frame(broker_client, b'{"GSS":36}', "Status"))
+    steps.append(_step(lambda: setattr(clock, "return_value", 16)))
+    _drive(broker_client, steps)
+    stream = watch_armme_panel(
+        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=None
+    )
+    if decoded:
+        report = next(stream).startup
+        assert next(stream).startup is None
+        stream.close()
+    else:
+        with pytest.raises(ArmMERequestError, match="Timed out") as exc:
+            next(stream)
+        assert isinstance(exc.value, panel_mqtt.ArmMEMqttInitialTimeout)
+        report = exc.value.startup
+    assert report == panel_mqtt.ArmMEMqttStartup(
+        connack_accepted=ack,
+        suback_accepted=sub,
+        info_request_queued=sub,
+        messages_received=received,
+        messages_retained=retained,
+        messages_before_request=early,
+        messages_decoded=decoded,
+    )
+    assert report.messages_ignored == received - decoded
+    assert broker_client.publish.call_count == int(sub)
+    assert broker_client.subscribe.call_count == int(ack)
+    broker_client.disconnect.assert_called_once()
+    for secret in (_EMAIL, _PASSWORD, _PIN, "98765", "private-value", "Dev/ArmMe"):
+        assert secret not in repr(report)
+
+
+def test_armme_startup_waiting_for_panel(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Communicator readings cannot establish a panel state or retry a PIN."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, b'{"PAN":"ready"}', "Status"),
+            _step(lambda: setattr(clock, "return_value", 16)),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        reconnect_delay=1,
+    )
+    with pytest.raises(ArmMERequestError, match="Timed out") as exc:
+        next(stream)
+    assert isinstance(exc.value, panel_mqtt.ArmMEMqttInitialTimeout)
+    assert exc.value.startup.messages_ignored == 1
+    assert exc.value.startup.messages_decoded == 0
+    assert _PIN not in repr(exc.value.startup)
+    assert broker_client.publish.call_count == 3
+    broker_client.connect.assert_called_once()
+    broker_client.disconnect.assert_called_once()

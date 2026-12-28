@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Report MQTT startup progress on the first ArmME update and on initial
+  timeout. Check acknowledgement flags and message counts without exposing
+  topics, payloads or credentials. Existing request error handlers still work.
+
 ## [0.3.8](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.8) — 2026-12-28
 
 - Support HTTPS snapshots and watching for devices advertising

@@ -64,11 +64,32 @@ class ArmMEMqttSnapshot:
     communicator: MqttCommunicatorStatus = field(default_factory=MqttCommunicatorStatus)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ArmMEMqttStartup:
+    """Observed milestones up to the first usable state or its deadline."""
+
+    connack_accepted: bool = False
+    suback_accepted: bool = False
+    info_request_queued: bool = False
+    messages_received: int = 0
+    messages_retained: int = 0
+    messages_before_request: int = 0
+    messages_decoded: int = 0
+
+    @property
+    def messages_ignored(self) -> int:
+        """Frames without a usable snapshot, including partial panel state."""
+        return self.messages_received - self.messages_decoded
+
+
 @dataclass(frozen=True)
 class ArmMEMqttUpdate:
     """One changed state, or a lost connection when snapshot is None."""
 
     snapshot: ArmMEMqttSnapshot | None
+    startup: ArmMEMqttStartup | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
 
     @property
     def available(self) -> bool:
