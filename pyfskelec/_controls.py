@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Literal
 
 from ._protocol import (
@@ -13,6 +14,8 @@ from ._protocol import (
     _ZONE_BYPASS,
     panel_action_payload,
     panel_status_path,
+    single_partition_path,
+    single_partition_row,
 )
 from .exceptions import (
     ArmMERequestError,
@@ -38,6 +41,10 @@ _ACTIONS = {
 }
 # Initial read-back plus two delayed reads. An exit delay may outlast this window.
 READ_DELAYS = (0, 1, 1)
+# Follow the Android client's pending/exit cadence, with a local attempt cap.
+_PENDING_SECONDS = 1
+_EXIT_SECONDS = 5
+_SINGLE_RECHECKS = 4
 
 
 def valid_panel_code(code: object) -> bool:
@@ -127,6 +134,7 @@ class PartitionCommand:
     partition: int
     mode: PartitionMode
     stay_id: int = 1
+    allow_single_stay: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.mode not in _ACTIONS:
@@ -135,6 +143,18 @@ class PartitionCommand:
             raise ValueError("stay_id must be a positive integer")
         if self.mode != "stay" and self.stay_id != 1:
             raise ValueError("Only stay mode accepts a stay_id")
+        if type(self.allow_single_stay) is not bool or (
+            self.allow_single_stay and (self.mode != "stay" or self.stay_id != 1)
+        ):
+            raise ValueError("allow_single_stay is a boolean for Stay profile 1 only")
+
+    def uses_single(self, cap: DeviceCapability) -> bool:
+        """Never fall back from a failed bulk request to a second status route."""
+        return (
+            self.allow_single_stay
+            and cap.partition_status
+            and not cap.partition_all_status
+        )
 
     def supported(self, cap: DeviceCapability) -> bool:
         available = {
@@ -143,7 +163,9 @@ class PartitionCommand:
             "sleep": cap.sleep_arm,
             "disarm": cap.disarm,
         }
-        return available[self.mode] and cap.partition_all_status
+        return available[self.mode] and (
+            cap.partition_all_status or self.uses_single(cap)
+        )
 
     @property
     def endpoint(self) -> str:
@@ -160,7 +182,12 @@ class PartitionCommand:
         self, data: object, cap: DeviceCapability, *, before_write: bool = False
     ) -> PartitionStatus | None:
         """Validate the addressed row; never infer disarmed from missing mode flags."""
-        row = _row(data, self.partition, "Partition")
+        single = self.uses_single(cap)
+        row = (
+            single_partition_row(data, self.partition)
+            if single
+            else _row(data, self.partition, "Partition")
+        )
         try:
             status = PartitionStatus.from_json(row)
         except (TypeError, ValueError, OverflowError):
@@ -168,12 +195,36 @@ class PartitionCommand:
         else:
             self._validate_modes(row, status, cap)
             state = status.alarm_state_for(cap)
+            if single:
+                self._check_single_stay(status, state, before_write=before_write)
             if self._matches(status, state):
                 return status
             if before_write:
                 self._check_ready(status, state)
             return None
         raise ArmMERequestError("Invalid partition status")
+
+    @staticmethod
+    def _check_single_stay(
+        status: PartitionStatus, state: AlarmState, *, before_write: bool
+    ) -> None:
+        # Missing optional flags must not be mistaken for a ready partition.
+        if (
+            status.exit_delay is None
+            or status.not_ready_status is not False
+            or status.reset_required is not False
+            or status.arm_failed is not False
+            or state
+            not in (AlarmState.DISARMED, AlarmState.ARMING, AlarmState.ARMED_STAY)
+            or status.away_armed
+            or status.sleep_armed
+            or status.active_stay_profiles - {1}
+        ):
+            if before_write:
+                raise PartitionStateRejectedError(
+                    "Cannot verify safe Stay state", status
+                )
+            raise ArmMERequestError("Cannot confirm Stay state")
 
     def _validate_modes(
         self, row: dict[str, object], status: PartitionStatus, cap: DeviceCapability
@@ -297,13 +348,56 @@ def command_payload(
     return payload
 
 
+@dataclass(slots=True)
+class Verification:
+    """Use one route and a bounded sequence of observations for one command."""
+
+    command: PartitionCommand | ZoneCommand
+    capability: DeviceCapability
+    _exiting: bool = field(default=False, init=False)
+
+    @property
+    def single(self) -> bool:
+        """Whether this is the opt-in single-partition Stay check."""
+        return isinstance(self.command, PartitionCommand) and self.command.uses_single(
+            self.capability
+        )
+
+    def observe(
+        self, data: object, *, before_write: bool = False
+    ) -> PartitionStatus | ZoneStatus | None:
+        """Only an accepted, pending single status can affect the next wait."""
+        state = self.command.observe(data, self.capability, before_write=before_write)
+        if self.single and isinstance(data, dict):
+            self._exiting = bool(data["ExitDelay"])
+        return state
+
+    def delays(self, standard: tuple[float, ...]) -> Iterator[float]:
+        """Keep the ordinary bulk and zone read-back schedules unchanged."""
+        if not self.single:
+            yield from standard
+            return
+        yield 0
+        for _ in range(_SINGLE_RECHECKS):
+            yield _EXIT_SECONDS if self._exiting else _PENDING_SECONDS
+
+
 def status_path(
     command: PartitionCommand | ZoneCommand,
     device: DeviceSummary,
     code: str,
     client_id: str,
     sid: str,
+    *,
+    capability: DeviceCapability | None = None,
 ) -> str:
+    """Use the advertised route for both preflight and confirmation."""
+    if (
+        capability is not None
+        and isinstance(command, PartitionCommand)
+        and command.uses_single(capability)
+    ):
+        return single_partition_path(device, code, command.partition, client_id, sid)
     return panel_status_path(
         device.device_type_id,
         device.device_id,

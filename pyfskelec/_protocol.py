@@ -144,17 +144,25 @@ def _parse_panel_status[PanelResult](
     return _parse_panel_object(data, ApiFailure.from_json, endpoint, panel_code)
 
 
-def _parse_single_partition(
-    data: object, partition: int, panel_code: str
-) -> PartitionStatus:
+def single_partition_row(data: object, partition: int) -> dict[str, Any]:
     """Match the single object to the requested number, not list position 1."""
     if not isinstance(data, dict) or data.get("Succeeded", True) is not True:
         raise ArmMERequestError("Partition status not confirmed")
     number = data.get("Partition", partition)
     if type(number) is not int or number != partition:
         raise ArmMERequestError("Inconsistent partition number")
+    return data
+
+
+def _parse_single_partition(
+    data: object, partition: int, panel_code: str
+) -> PartitionStatus:
+    """Parse the validated single-status row for monitoring."""
     return _parse_panel_object(
-        data, PartitionStatus.from_json, _SINGLE_PARTITION_STATUS, panel_code
+        single_partition_row(data, partition),
+        PartitionStatus.from_json,
+        _SINGLE_PARTITION_STATUS,
+        panel_code,
     )
 
 

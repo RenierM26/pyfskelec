@@ -299,7 +299,7 @@ the async client. **These can change the state of a real alarm.** Pass an
 enabled REST device from discovery and an ASCII digit string for the code.
 Keep leading zeros. Neither method uses MQTT.
 
-- `set_partition_mode(device, panel_code, *, mode, partition=1, stay_id=1)`
+- `set_partition_mode(device, panel_code, *, mode, partition=1, stay_id=1, allow_single_stay=False)`
   returns the confirmed `PartitionStatus`. Use `"away"`, `"stay"`, `"sleep"` or
   `"disarm"`. Only stay accepts a non-default profile. There is no automatic
   disarm, reset or bypass to make an arm request succeed.
@@ -331,11 +331,41 @@ armed state. Partition checks require explicit status for advertised stay
 profiles and sleep mode. Disarm also requires an explicit stay 1 flag.
 
 After one command POST, a positive acknowledgement **is not proof of state**.
-The client checks the target immediately and, if still pending, up to twice
-more at one-second intervals. A longer exit delay may outlast these checks.
+The default bulk and bypass routes check the target immediately and, if
+still pending, up to twice more at one-second intervals. A longer exit
+delay may outlast these checks.
 Only a matching status and confirmed session close result in a return value.
 The existing synchronous low-level actions still return acknowledgements,
 not verified state. Avoid HTTP middleware that retries POST requests.
+
+### Opt-in Stay 1 with single-partition status
+
+For an explicit user request only, pass `mode="stay", stay_id=1,
+allow_single_stay=True`. The opt-in is invalid with other modes or
+profiles. It permits a single-object verification route when fresh
+capabilities advertise `PartitionStatus` without `PartitionAllStatus`,
+**both** `StayArm` and at least one `StayArms` profile, and the target
+passes the normal device and access checks. A count alone is not
+authorization. Bulk remains preferred and there is no fallback on error.
+
+The client reads the requested partition before and after the command.
+An explicit partition number must match. It requires explicit
+`AwayArmed`, `Alarmed`, `StayArmed1`, all other advertised modes and
+`ExitDelay`, with `NotReadyStatus`, `ArmFail` and `ResetRequired` explicitly
+clear. It writes only for a known disarmed, ready state. An unambiguous
+Stay 1 already in effect requires no write. It never sends a disarm or
+bypass, retries a rejected status request with the code, or repeats the
+command to obtain confirmation.
+
+After one acknowledged write the client reads immediately and makes at
+most four further reads, waiting five seconds after an exit-delay report
+and one second otherwise. These are wait intervals, not a total network
+timeout. Stay 1 during an exit delay is **not** confirmation. A missing,
+inconsistent or persistently pending result is unconfirmed. The single
+route is based on Android 5.2.9 behavior and synthetic tests, not a live
+hardware trial.
+
+### Command errors
 
 - `PanelOpenNotSentError` (an `ArmMERequestError` subclass) means the
   client did not send Open. For Open itself, the synchronous client recognizes
