@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ._controls import bypass_blocked_reason, control_blocked_reason, valid_panel_code
-from ._wifi import WifiDiagnostics, WifiMode
+from ._wifi import WifiDiagnostics, WifiMode, WifiOutcome, WifiReport
 from .client import ArmMEClient, new_session_id
 from .exceptions import (
     ArmMEAuthError,
@@ -33,6 +33,7 @@ from .models import (
     DeviceRealtimeProperties,
     DeviceSummary,
     OperationResult,
+    PanelHealth,
     PanelSnapshot,
     PanelStateUpdate,
     PartitionAccess,
@@ -65,6 +66,7 @@ __all__ = [
     "DeviceRealtimeProperties",
     "DeviceSummary",
     "OperationResult",
+    "PanelHealth",
     "PanelOpenNotSentError",
     "PanelOpenRejectedError",
     "PanelSessionError",
@@ -77,6 +79,8 @@ __all__ = [
     "TokenBundle",
     "WifiDiagnostics",
     "WifiMode",
+    "WifiOutcome",
+    "WifiReport",
     "ZoneStatus",
     "bypass_blocked_reason",
     "control_blocked_reason",

@@ -450,3 +450,73 @@ def test_network_timeout_still_closes(
     assert snap.signal_sim1 is snap.signal_sim2 is None
     assert snap.wifi and snap.wifi.active_path == "wifi" and snap.wifi.local_ip is None
     assert request.call_count == 9 and _calls(request)[-1] == ("POST", _CLOSE)
+
+
+def test_wifi_legacy_settings_snapshot(authorized: tuple[ArmMEClient, Mock]) -> None:
+    """Keep status-only polling compatible with numeric flags and a string key."""
+    client, request = authorized
+    base = _sample()
+    request.side_effect = [
+        *base[:-1],
+        _response([{"Setting": "4", "IsAvailable": 1, "Status": 1}]),
+        _response({"Succeeded": True}),
+        _response({"Succeeded": True}),
+        base[-1],
+    ]
+    data = client.read_snapshot(_DEVICE, _CODE, wifi="status")
+    assert data.wifi and data.wifi.active_path == "wifi"
+    assert _calls(request)[-1] == ("POST", _CLOSE)
+    assert request.call_count == 8
+
+
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        (
+            {
+                "LocalIP": "192.0.2.1",
+                "GatewayIP": "192.0.2.254",
+                "Netmask": "255.255.255.0",
+            },
+            "ok",
+        ),
+        ({"LocalIP": "192.0.2.1"}, "partial"),
+        ({"DeviceId": 999, "LocalIP": "192.0.2.1"}, "invalid_response"),
+    ],
+)
+def test_snapshot_health_and_wifi_outcomes(
+    authorized: tuple[ArmMEClient, Mock], address: dict[str, object], expected: str
+) -> None:
+    """Check the same typed results with a blocking client and no extra Open."""
+    client, request = authorized
+    base = _sample()
+    request.side_effect = [
+        _response(
+            {
+                "Succeeded": True,
+                "SerialReady": False,
+                "SerialState": "3",
+                "WirelessEnabled": True,
+            }
+        ),
+        *base[1:3],
+        _response({"AcFail": False}),
+        _response([{"Setting": 4, "IsAvailable": 1, "Status": 1}]),
+        _response({"Succeeded": True}),
+        _response({"Succeeded": True}),
+        _response(address),
+        _response({"SSID": "fixture-network"}),
+        requests.Timeout("private-network"),
+        base[-1],
+    ]
+    data = client.read_snapshot(_DEVICE, _CODE, wifi="full")
+    assert data.health.serial_ready is False and data.health.serial_state == 3
+    assert data.health.wireless_enabled is True
+    assert data.health.communicator_ac_failure is False
+    assert data.wifi_report.status == "ok" and data.wifi_report.signal == "timeout"
+    assert data.wifi_report.network == expected
+    assert all(
+        value not in repr(data)
+        for value in ("fixture-network", "private-network", "192.0.2.1")
+    )
+    assert _calls(request)[-1] == ("POST", _CLOSE)

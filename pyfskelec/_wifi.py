@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from ipaddress import IPv4Address, IPv4Network
 from typing import Literal
 
@@ -55,6 +57,15 @@ def payload(
     }
 
 
+def _setting_flag(value: object) -> bool | None:
+    """Match panel settings' binary flags, without coercing missing flags to off."""
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    return None
+
+
 def settings(data: object) -> WifiDiagnostics | None:
     """Require a unique Wi-Fi setting; wireless peripherals use another row."""
     if not isinstance(data, list):
@@ -63,18 +74,16 @@ def settings(data: object) -> WifiDiagnostics | None:
         row
         for row in data
         if isinstance(row, dict)
-        and type(row.get("Setting")) is int
-        and row["Setting"] == 4
+        and type(row.get("Setting")) in (int, str)
+        and str(row["Setting"]) == "4"
     ]
     if len(rows) != 1:
         return None
-    available = rows[0].get("IsAvailable")
-    enabled = rows[0].get("Status")
-    if not isinstance(available, bool):
+    available = _setting_flag(rows[0].get("IsAvailable"))
+    if available is None:
         return None
-    return WifiDiagnostics(
-        available, enabled if available and isinstance(enabled, bool) else None
-    )
+    enabled = _setting_flag(rows[0].get("Status")) if available else None
+    return WifiDiagnostics(available, enabled)
 
 
 def _valid(data: object) -> bool:
@@ -150,3 +159,109 @@ def signal_bars(data: object, name: str) -> int | None:
                 if type(value) is int and value > 0:
                     return min(value, 4)
     return None
+
+
+class WifiOutcome(StrEnum):
+    """Sanitized results of optional Wi-Fi checks, never an inferred route."""
+
+    NOT_REQUESTED = "not_requested"
+    OK = "ok"
+    UNSUPPORTED = "unsupported"
+    DISABLED = "disabled"
+    ROUTER_UNCONFIRMED = "router_unconfirmed"
+    SERVER_UNCONFIRMED = "server_unconfirmed"
+    TIMEOUT = "timeout"
+    REQUEST_FAILED = "request_failed"
+    INVALID_RESPONSE = "invalid_response"
+    NETWORK_NOT_FOUND = "network_not_found"
+    PARTIAL = "partial"
+
+
+@dataclass(frozen=True)
+class WifiReport:
+    """Outcomes of the status, address and signal steps of this read only."""
+
+    status: WifiOutcome = WifiOutcome.NOT_REQUESTED
+    network: WifiOutcome = WifiOutcome.NOT_REQUESTED
+    signal: WifiOutcome = WifiOutcome.NOT_REQUESTED
+
+
+def _failure(data: object) -> WifiOutcome:
+    return data if isinstance(data, WifiOutcome) else WifiOutcome.INVALID_RESPONSE
+
+
+def _link_result(data: object, unconfirmed: WifiOutcome) -> WifiOutcome:
+    if confirmed(data):
+        return WifiOutcome.OK
+    if isinstance(data, dict) and _valid(data) and data.get("Succeeded") is False:
+        return unconfirmed
+    return _failure(data)
+
+
+def _settings_reason(raw: object, result: WifiDiagnostics | None) -> WifiOutcome:
+    if result is not None:
+        if not result.available:
+            return WifiOutcome.UNSUPPORTED
+        if result.enabled is False:
+            return WifiOutcome.DISABLED
+    return _failure(raw)
+
+
+class Probe:
+    """Share request ordering and safe outcome reporting across HTTPS clients."""
+
+    def __init__(self, mode: WifiMode, device_id: int) -> None:
+        self.mode = mode
+        self.device_id = device_id
+        self.wifi: WifiDiagnostics | None = None
+        self.report = WifiReport()
+
+    def steps(self) -> Generator[str, object]:
+        """Yield each permitted endpoint, accepting its response or failure code."""
+        if self.mode == "off":
+            return
+        raw = yield SETTINGS
+        result = self.wifi = settings(raw)
+        if not result or not result.enabled:
+            self.report = WifiReport(_settings_reason(raw, result))
+            return
+        router = _link_result((yield ROUTER), WifiOutcome.ROUTER_UNCONFIRMED)
+        if router is not WifiOutcome.OK:
+            self.report = WifiReport(router)
+            return
+        result = replace(result, router_connected=True)
+        server = _link_result((yield SERVER), WifiOutcome.SERVER_UNCONFIRMED)
+        self.report = WifiReport(server)
+        if server is WifiOutcome.OK:
+            result = replace(result, server_connected=True)
+            if self.mode in ("network", "full"):
+                raw = yield INFO
+                result = with_connection_info(result, raw, self.device_id)
+                count = sum(
+                    value is not None
+                    for value in (result.local_ip, result.gateway_ip, result.netmask)
+                )
+                network = _failure(raw)
+                if count:
+                    network = WifiOutcome.OK if count == 3 else WifiOutcome.PARTIAL
+                self.report = replace(self.report, network=network)
+        if self.mode in ("signal", "full"):
+            raw = yield NETWORK
+            if name := configured_network(raw):
+                raw = yield SCAN
+                bars = signal_bars(raw, name)
+                result = replace(result, signal_bars=bars)
+                signal = _failure(raw)
+                if bars is not None:
+                    signal = WifiOutcome.OK
+                elif isinstance(raw, list) and all(
+                    isinstance(row, dict)
+                    and isinstance(row.get("SSID"), str)
+                    and row["SSID"] != name
+                    for row in raw
+                ):
+                    signal = WifiOutcome.NETWORK_NOT_FOUND
+            else:
+                signal = _failure(raw)
+            self.report = replace(self.report, signal=signal)
+        self.wifi = result

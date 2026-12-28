@@ -99,6 +99,7 @@ from .models import (
     DeviceRealtimeProperties,
     DeviceSummary,
     OperationResult,
+    PanelHealth,
     PanelSnapshot,
     PanelStateUpdate,
     PartitionStatus,
@@ -1126,13 +1127,13 @@ class ArmMEClient:
 
     def _wifi_diagnostics(
         self, device: DeviceSummary, sid: str, mode: _wifi.WifiMode
-    ) -> _wifi.WifiDiagnostics | None:
+    ) -> _wifi.Probe:
         deadline = time.monotonic() + 8
 
         def post(path: str) -> object:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return _wifi.WifiOutcome.TIMEOUT
             payload = _wifi.payload(
                 path, device.device_id, device.device_type_id, self.client_id, sid
             )
@@ -1147,30 +1148,25 @@ class ArmMEClient:
                 if response.status_code == 401:
                     raise ArmMEAuthError("ArmME authentication rejected")
                 if response.status_code != 200:
-                    return None
+                    return _wifi.WifiOutcome.REQUEST_FAILED
                 return response.json()
-            except (requests.RequestException, ValueError, RecursionError):
-                return None
+            except requests.Timeout:
+                return _wifi.WifiOutcome.TIMEOUT
+            except (ValueError, RecursionError):
+                return _wifi.WifiOutcome.INVALID_RESPONSE
+            except requests.RequestException:
+                return _wifi.WifiOutcome.REQUEST_FAILED
 
-        result = _wifi.settings(post(_wifi.SETTINGS))
-        if not result or not result.enabled:
-            return result
-        if not _wifi.confirmed(post(_wifi.ROUTER)):
-            return result
-        result = replace(result, router_connected=True)
-        if _wifi.confirmed(post(_wifi.SERVER)):
-            result = replace(result, server_connected=True)
-            if mode in ("network", "full"):
-                result = _wifi.with_connection_info(
-                    result, post(_wifi.INFO), device.device_id
-                )
-        if mode in ("signal", "full") and (
-            name := _wifi.configured_network(post(_wifi.NETWORK))
-        ):
-            result = replace(
-                result, signal_bars=_wifi.signal_bars(post(_wifi.SCAN), name)
-            )
-        return result
+        probe = _wifi.Probe(mode, device.device_id)
+        steps = probe.steps()
+        path = next(steps, None)
+        while path is not None:
+            reply = post(path)
+            try:
+                path = steps.send(reply)
+            except StopIteration:
+                break
+        return probe
 
     def read_snapshot(
         self,
@@ -1189,11 +1185,12 @@ class ArmMEClient:
         with self.panel_session(device, panel_code) as (sid, info):
             try:
                 snapshot = self._read_snapshot(device, panel_code, partition, sid)
+                probe = self._wifi_diagnostics(device, sid, wifi)
                 result = replace(
                     snapshot,
-                    wifi=self._wifi_diagnostics(device, sid, wifi)
-                    if wifi != "off"
-                    else None,
+                    wifi=probe.wifi,
+                    wifi_report=probe.report,
+                    health=PanelHealth.from_session(info, snapshot.communicator),
                     signal_sim1=info.ss1,
                     signal_sim2=info.ss2,
                     sigfox_enabled=info.sigfox_enabled
