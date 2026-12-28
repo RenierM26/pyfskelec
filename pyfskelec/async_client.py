@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable as _Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
-import json
+from dataclasses import dataclass as _dataclass, field as _field, replace
+import json as _json
 import math
 from time import monotonic
-from types import SimpleNamespace
+from types import SimpleNamespace as _SimpleNamespace
 from typing import Any
 
-from . import _assignments, _wifi
+from . import _assignments, _async_transport, _wifi
+from ._async_transport import (
+    _CloseNotSent,
+    _TransportError,
+    _TransportTimeout,
+    aiohttp,
+    wifi_scan_trace,
+)
 from ._controls import (
     READ_DELAYS,
+    ControlTarget,
     PartitionCommand,
     PartitionMode,
     Verification,
@@ -25,30 +33,28 @@ from ._controls import (
     command_payload,
     status_path,
     valid_panel_code,
+    validate_control_request,
     validate_target,
 )
+from ._monitoring import PanelReader as _PanelReader
 from ._protocol import (
     _CAPABILITY,
     _CLOSE_CONNECTION,
     _COM_STATUS,
     _DEVICES,
     _OPEN_CONNECTION,
-    _PARTITION_STATUS,
     _PROPERTIES,
     _REALTIME_PROPERTIES,
-    _ZONE_STATUS,
     _parse_capability,
     _parse_devices,
     _parse_panel_object,
-    _parse_panel_status,
-    _parse_single_partition,
     _parse_token_data,
     close_payload,
     communicator_path,
     new_session_id,
     open_payload,
-    panel_status_path,
-    single_partition_path,
+    panel_status_path as _panel_status_path,
+    single_partition_path as _single_partition_path,
     use_single_partition_status,
 )
 from ._session import PanelSessions, parse_open_info, require_close, require_open
@@ -64,14 +70,16 @@ from .exceptions import (
     ArmMEAuthError,
     ArmMEError,
     ArmMERequestError,
+    CommandRejectedError,
     CommandUnconfirmedError,
+    PanelIdentityError,
     PanelOpenNotSentError,
     PanelOpenRejectedError,
     PanelSessionError,
 )
-from .inventory import panel_inventory
+from .inventory import panel_inventory, resolve_panel_metadata
 from .models import (
-    ApiFailure,
+    ApiFailure as _ApiFailure,
     ComStatus,
     DeviceCapability,
     DeviceConfigNames,
@@ -87,15 +95,18 @@ from .models import (
 )
 from .panel import MonitoringSnapshot, PanelBatch, PanelView
 
-try:
-    import aiohttp
-except ModuleNotFoundError as error:
-    if error.name != "aiohttp":
-        raise
-    raise ImportError("Install pyfskelec[async] for native HTTPS polling") from None
+# Preserve named imports alongside the documented __all__.
+ApiFailure = _ApiFailure
+json = _json
+SimpleNamespace = _SimpleNamespace
+dataclass = _dataclass
+field = _field
+panel_status_path = _panel_status_path
+single_partition_path = _single_partition_path
 
 __all__ = [
     "AsyncArmMEClient",
+    "ControlTarget",
     "MonitoringSnapshot",
     "PanelBatch",
     "PanelOpenNotSentError",
@@ -106,30 +117,6 @@ __all__ = [
 _CLOSE_DELAYS = (1, 2, 4, 8)
 
 
-def wifi_scan_trace(on_scan: Callable[[], None]) -> aiohttp.TraceConfig:
-    """Observe a dispatched scan on a borrowed session, not just a request for one.
-
-    Install when constructing the session. No URL, credentials or payload
-    are passed to the callback. A later timeout does not undo dispatch.
-    """
-
-    async def sent(
-        _session: aiohttp.ClientSession,
-        _context: SimpleNamespace,
-        params: aiohttp.TraceRequestHeadersSentParams,
-    ) -> None:
-        if params.method == "POST" and params.url.path == _wifi.SCAN:
-            on_scan()
-
-    trace = aiohttp.TraceConfig()
-    trace.on_request_headers_sent.append(sent)
-    return trace
-
-
-class _TransportError(ArmMERequestError):
-    """A request failed in transit; delivery of that request is unknown."""
-
-
 @contextmanager
 def _before_open() -> Iterator[None]:
     """Only preparation failed; the panel transaction has not started."""
@@ -137,38 +124,6 @@ def _before_open() -> Iterator[None]:
         yield
     except _TransportError:
         raise PanelOpenNotSentError("Panel transaction could not start") from None
-
-
-class _TransportTimeout(_TransportError):
-    """Distinguish a timeout without retaining the request or response."""
-
-
-def _transport_error(error: BaseException) -> type[_TransportError]:
-    return _TransportTimeout if isinstance(error, TimeoutError) else _TransportError
-
-
-class _CloseNotSent(ArmMERequestError):
-    """A transient failure acquiring a connection, before sending Close."""
-
-
-@dataclass(frozen=True, slots=True)
-class _ReadScope:
-    device: DeviceSummary
-    pin: str = field(repr=False)
-    sid: str = field(repr=False)
-    capability: DeviceCapability
-    primary: int
-
-    def path(self, zone_partition: int | None = None) -> str:
-        """Use the same session for all explicitly scoped reads."""
-        return panel_status_path(
-            self.device.device_type_id,
-            self.device.device_id,
-            self.pin,
-            DEFAULT_CLIENT_ID,
-            self.sid,
-            partition=zone_partition,
-        )
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
@@ -233,60 +188,16 @@ class AsyncArmMEClient:
             if self._token is None:
                 raise ArmMEAuthError("Not authenticated")
             headers["Authorization"] = f"Bearer {self._token.access_token}"
-        timeout = self._timeout
-        if path in (_OPEN_CONNECTION, _CLOSE_CONNECTION) and timeout.total is not None:
-            # A total timeout alone cannot tell us whether a POST was sent.
-            # Give pool/socket acquisition a distinct, earlier deadline. Do not
-            # let aiohttp round it up to the total timeout on longer requests.
-            timeout = aiohttp.ClientTimeout(
-                total=timeout.total,
-                connect=timeout.total * 0.9,
-                ceil_threshold=math.inf,
-            )
-        received = False
-        failure: type[ArmMERequestError] = _TransportError
-        try:
-            async with self._session.request(
-                method,
-                DEFAULT_BASE_URL + path,
-                headers=headers,
-                data=form,
-                json=payload,
-                allow_redirects=False,
-                raise_for_status=False,
-                timeout=timeout,
-            ) as response:
-                received = True
-                status = response.status
-                if status != 200 and not (form is not None and status == 400):
-                    return status, None
-                body = await response.read()
-        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as err:
-            # Only connector-specific failures before a response are conclusive.
-            # Never retry TLS validation errors, HTTP errors or lost replies.
-            if not received and method == "POST" and path == _OPEN_CONNECTION:
-                failure = PanelOpenNotSentError
-            elif (
-                not received
-                and method == "POST"
-                and path == _CLOSE_CONNECTION
-                and not isinstance(err, aiohttp.ClientSSLError)
-            ):
-                failure = _CloseNotSent
-            else:
-                failure = _transport_error(err)
-        except (aiohttp.ClientError, TimeoutError, OSError) as err:
-            failure = _transport_error(err)
-        except ValueError:
-            failure = ArmMERequestError
-        else:
-            try:
-                return status, json.loads(body)
-            except (ValueError, RecursionError):
-                pass
-            raise ArmMERequestError("Invalid ArmME JSON response")
-        # Keep URLs, PINs and response bodies out of the exception chain.
-        raise failure("ArmME HTTPS request failed")
+        return await _async_transport.send(
+            self._session,
+            self._timeout,
+            DEFAULT_BASE_URL,
+            method,
+            path,
+            headers,
+            form,
+            payload,
+        )
 
     async def _authenticate(self, form: dict[str, str]) -> TokenBundle:
         form.update(client_id=DEFAULT_CLIENT_ID, client_secret=DEFAULT_CLIENT_SECRET)
@@ -381,8 +292,13 @@ class AsyncArmMEClient:
 
     async def get_device_properties(self, device_id: int) -> DeviceProperties:
         """Read configuration and zone names without opening the panel."""
+        async with self._lock:
+            await self._ensure_token()
+            return await self._properties(device_id)
+
+    async def _properties(self, device_id: int) -> DeviceProperties:
         endpoint = _PROPERTIES
-        data = await self._metadata(f"{endpoint}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
+        data = await self._get(f"{endpoint}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
         if isinstance(data, dict) and data.get("Succeeded", True) is not True:
             raise ArmMERequestError("Device properties unavailable")
         return _parse_panel_object(data, DeviceProperties.from_json, endpoint)
@@ -514,8 +430,14 @@ class AsyncArmMEClient:
         stay_id: int = 1,
         allow_single_stay: bool = False,
         allow_single_arm: bool = False,
+        approve_target: Callable[[ControlTarget], bool] | None = None,
     ) -> PartitionStatus:
-        """Verify a mode change; single-status arming needs explicit opt-in."""
+        """Verify a mode change; single-status arming needs explicit opt-in.
+
+        With approve_target, refresh identity, capabilities and grants under
+        the command lock. The synchronous callback must return True before
+        Open. It cannot replace the SDK's access and verification checks.
+        """
         result = await self._control(
             device,
             panel_code,
@@ -526,6 +448,7 @@ class AsyncArmMEClient:
                 allow_single_stay=allow_single_stay,
                 allow_single_arm=allow_single_arm,
             ),
+            approve_target,
         )
         assert isinstance(result, PartitionStatus)
         return result
@@ -538,10 +461,11 @@ class AsyncArmMEClient:
         zone: int,
         bypass: bool,
         partition: int = 1,
+        approve_target: Callable[[ControlTarget], bool] | None = None,
     ) -> ZoneStatus:
-        """Set or remove one bypass and return the confirmed zone state."""
+        """Verify one bypass with the same optional approval as set_partition_mode."""
         result = await self._control(
-            device, panel_code, ZoneCommand(partition, zone, bypass)
+            device, panel_code, ZoneCommand(partition, zone, bypass), approve_target
         )
         assert isinstance(result, ZoneStatus)
         return result
@@ -559,15 +483,49 @@ class AsyncArmMEClient:
             raise CommandUnconfirmedError(f"Command not confirmed: HTTP {status}")
         check_acknowledgement(data)
 
+    async def _control_target(
+        self, expected: DeviceSummary, capability: DeviceCapability
+    ) -> ControlTarget:
+        """Resolve a single, unambiguous target without re-entering the lock."""
+        devices = _parse_devices(await self._get(f"{_DEVICES}/{DEFAULT_CLIENT_ID}"))
+        matches = [d for d in devices if d.device_id == expected.device_id]
+        if len(matches) != 1 or not capability.matches_device(expected):
+            raise PanelIdentityError("Missing or inconsistent control target")
+        device, names = resolve_panel_metadata(
+            matches[0], await self._properties(expected.device_id)
+        )
+        if not capability.matches_device(device) or (
+            expected.serial_no and device.serial_no != expected.serial_no
+        ):
+            raise PanelIdentityError("Changed control identity")
+        return ControlTarget(device, capability, names)
+
     async def _control(
-        self, device: DeviceSummary, code: str, command: PartitionCommand | ZoneCommand
+        self,
+        device: DeviceSummary,
+        code: str,
+        command: PartitionCommand | ZoneCommand,
+        approve_target: Callable[[ControlTarget], bool] | None,
     ) -> PartitionStatus | ZoneStatus:
-        validate_target(device, code, command.partition)
+        if approve_target is None:
+            validate_target(device, code, command.partition)
+        else:
+            # A previously denied grant can be restored, but only a fresh
+            # listing in this same transaction may establish that.
+            validate_control_request(device, code, command.partition)
         async with self._lock:
             self._sessions.check(device.device_id)
             with _before_open():
                 await self._ensure_token()
                 cap = await self._capability(device.device_id)
+                if approve_target is not None:
+                    target = await self._control_target(device, cap)
+                    device = target.device
+                    # Do not share mutable nested account data with a callback
+                    # that could inadvertently change the target we validate.
+                    if approve_target(deepcopy(target)) is not True:
+                        raise CommandRejectedError("Target not approved")
+                    validate_target(device, code, command.partition)
             check_capability(command, device, cap)
             async with self._panel(device, code):
                 sid = new_session_id()
@@ -674,88 +632,6 @@ class AsyncArmMEClient:
             raise ArmMERequestError(f"ArmME status request failed: HTTP {status}")
         return data
 
-    async def _batch_status(
-        self, scope: _ReadScope, numbers: tuple[int, ...]
-    ) -> dict[int, PartitionStatus]:
-        if scope.capability.partition_all_status:
-            rows = _parse_panel_status(
-                await self._batch_get(scope.path()),
-                PartitionStatus.from_json,
-                _PARTITION_STATUS,
-                scope.pin,
-            )
-            if isinstance(rows, ApiFailure):
-                raise ArmMERequestError("Partition status unavailable")
-            return {n: rows[n - 1] for n in numbers if n <= len(rows)}
-        result = {}
-        for n in numbers:
-            path = single_partition_path(
-                scope.device, scope.pin, n, DEFAULT_CLIENT_ID, scope.sid
-            )
-            try:
-                result[n] = _parse_single_partition(
-                    await self._batch_get(path), n, scope.pin
-                )
-            except ArmMERequestError as err:
-                if n == scope.primary or isinstance(err, _TransportError):
-                    raise
-        return result
-
-    async def _batch_zones(
-        self, scope: _ReadScope, n: int
-    ) -> tuple[tuple[ZoneStatus, ...], frozenset[int]]:
-        data = await self._batch_get(scope.path(n))
-        rows = _parse_panel_status(data, ZoneStatus.from_json, _ZONE_STATUS, scope.pin)
-        if isinstance(rows, ApiFailure) or len(rows) > scope.capability.zones:
-            raise ArmMERequestError("Invalid zone report")
-        # The parser already verified every explicit ID against its position.
-        ids = (
-            frozenset(k for k, item in enumerate(data, 1) if "ZoneId" in item)
-            if isinstance(data, list)
-            else frozenset()
-        )
-        return tuple(rows), ids
-
-    async def _batch_links(
-        self,
-        scope: _ReadScope,
-        statuses: dict[int, PartitionStatus],
-        limit: int | None,
-        zone_partitions: tuple[int, ...] | None,
-    ) -> PanelBatch:
-        links: dict[int, ZoneAssignments | None] = {}
-        zones: dict[int, tuple[ZoneStatus, ...]] = {}
-        identified: dict[int, frozenset[int]] = {}
-        if scope.capability.zone_status and scope.capability.zones:
-            for n in statuses:
-                if zone_partitions is not None and n not in zone_partitions:
-                    continue
-                try:
-                    zones[n], identified[n] = await self._batch_zones(scope, n)
-                except ArmMERequestError as err:
-                    if n == scope.primary or isinstance(err, _TransportError):
-                        raise
-                    continue
-                if limit is not None:
-                    links[n] = await self._zone_assignments(
-                        scope.device, scope.pin, n, scope.sid, limit
-                    )
-        primary = MonitoringSnapshot(
-            scope.device.device_id,
-            scope.primary,
-            (),
-            zones.pop(scope.primary, ()),
-            None,
-            None,
-            None,
-            False,
-            single_partition=None
-            if scope.capability.partition_all_status
-            else statuses[scope.primary],
-            scoped=statuses,
-        )
-        return PanelBatch(primary, zones, links, identified)
-
     async def read_panel(
         self,
         device: DeviceSummary,
@@ -808,39 +684,29 @@ class AsyncArmMEClient:
             requested=include_zone_assignments,
         )
         numbers = (partition, *(n for n in inventory.partitions if n != partition))
-        async with self._lock:
-            async with self._panel(device, panel_code) as info:
-                scope = _ReadScope(
-                    device, panel_code, new_session_id(), capability, partition
-                )
-                statuses = await self._batch_status(scope, numbers)
-                batch = await self._batch_links(scope, statuses, limit, zone_partitions)
-                com, cached = await self._communicator(device, scope.sid)
-                probe = await self._wifi_diagnostics(device, scope.sid, wifi)
-            if com is not None and not cached and self._interval:
-                self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
-            snapshot = replace(
-                batch.primary,
-                signal_sim1=info.ss1,
-                signal_sim2=info.ss2,
-                communicator=com,
-                communicator_cached=cached,
-                wifi=probe.wifi,
-                wifi_report=probe.report,
-                health=PanelHealth.from_session(info, com),
-                sigfox_enabled=info.sigfox_enabled
-                if isinstance(info.sigfox_enabled, bool)
-                else None,
+
+        async def read(sid: str) -> PanelBatch:
+            reader = _PanelReader(
+                device,
+                panel_code,
+                sid,
+                DEFAULT_CLIENT_ID,
+                partition,
+                self._batch_get,
+                self._zone_assignments,
             )
-            return PanelView(
-                snapshot,
-                batch.extra_zones,
-                batch.assignments,
-                batch.identified_zones,
-                device=device,
-                capability=capability,
-                inventory=inventory,
-            )
+            return await reader.batch(capability, numbers, limit, zone_partitions)
+
+        batch = await self._monitor(device, panel_code, wifi, read)
+        return PanelView(
+            batch.primary,
+            batch.extra_zones,
+            batch.assignments,
+            batch.identified_zones,
+            device=device,
+            capability=capability,
+            inventory=inventory,
+        )
 
     async def read_snapshot(
         self,
@@ -875,65 +741,59 @@ class AsyncArmMEClient:
             panel_code,
             requested=include_zone_assignments,
         )
+
+        async def read(sid: str) -> PanelBatch:
+            reader = _PanelReader(
+                device,
+                panel_code,
+                sid,
+                DEFAULT_CLIENT_ID,
+                partition,
+                self._get,
+                self._zone_assignments,
+            )
+            return await reader.snapshot(single)
+
+        batch = await self._monitor(device, panel_code, wifi, read, primary_limit=limit)
+        return batch.primary
+
+    async def _monitor(
+        self,
+        device: DeviceSummary,
+        panel_code: str,
+        wifi: _wifi.WifiMode,
+        read: Callable[[str], _Awaitable[PanelBatch]],
+        *,
+        primary_limit: int | None = None,
+    ) -> PanelBatch:
+        """One transaction, with telemetry published only after a confirmed Close."""
         async with self._lock:
             async with self._panel(device, panel_code) as info:
                 sid = new_session_id()
-                args = (
-                    device.device_type_id,
-                    device.device_id,
-                    panel_code,
-                    DEFAULT_CLIENT_ID,
-                    sid,
-                )
-                selected = None
-                if single:
-                    path = single_partition_path(
-                        device, panel_code, partition, DEFAULT_CLIENT_ID, sid
-                    )
-                    selected = _parse_single_partition(
-                        await self._get(path), partition, panel_code
-                    )
-                    parts: list[PartitionStatus] = []
-                else:
-                    rows = _parse_panel_status(
-                        await self._get(panel_status_path(*args)),
-                        PartitionStatus.from_json,
-                        _PARTITION_STATUS,
-                        panel_code,
-                    )
-                    if isinstance(rows, ApiFailure):
-                        raise ArmMERequestError("Partition status unavailable")
-                    parts = rows
-                zones = _parse_panel_status(
-                    await self._get(panel_status_path(*args, partition=partition)),
-                    ZoneStatus.from_json,
-                    _ZONE_STATUS,
-                    panel_code,
-                )
-                if isinstance(zones, ApiFailure):
-                    raise ArmMERequestError("Zone status unavailable")
+                batch = await read(sid)
                 com, cached = await self._communicator(device, sid)
-                assignments = await self._zone_assignments(
-                    device, panel_code, partition, sid, limit
-                )
+                # Legacy snapshots read links after ComStatus. Scoped batches
+                # read them alongside each selected partition's zones.
+                assignments = None
+                if primary_limit is not None:
+                    assignments = await self._zone_assignments(
+                        device, panel_code, batch.primary.partition, sid, primary_limit
+                    )
                 probe = await self._wifi_diagnostics(device, sid, wifi)
             if com is not None and not cached and self._interval:
                 self._telemetry[device.device_id] = (monotonic(), deepcopy(com))
-            return MonitoringSnapshot(
-                device.device_id,
-                partition,
-                tuple(parts),
-                tuple(zones),
-                info.ss1,
-                info.ss2,
-                com,
-                cached,
+            primary = replace(
+                batch.primary,
+                signal_sim1=info.ss1,
+                signal_sim2=info.ss2,
+                communicator=com,
+                communicator_cached=cached,
                 wifi=probe.wifi,
                 wifi_report=probe.report,
-                single_partition=selected,
                 zone_assignments=assignments,
                 health=PanelHealth.from_session(info, com),
                 sigfox_enabled=info.sigfox_enabled
                 if isinstance(info.sigfox_enabled, bool)
                 else None,
             )
+            return replace(batch, primary=primary)

@@ -20,9 +20,12 @@ import pytest
 from pyfskelec import (
     ArmMEAuthError,
     ArmMERequestError,
+    CommandRejectedError,
+    ControlTarget,
     DeviceCapability,
     DeviceConfigNames,
     DeviceSummary,
+    PanelIdentityError,
     PanelOpenNotSentError,
     PartitionStatus,
     async_client,
@@ -1889,3 +1892,184 @@ async def test_read_panel_view(monkeypatch: pytest.MonkeyPatch) -> None:
             "ComStatus",
             "Close",
         ]
+
+
+_CONTROL_CAP = {
+    "DeviceTypeId": 7,
+    "Partitions": 2,
+    "PartitionAllStatus": True,
+    "AwayArm": True,
+    "Zones": 1,
+    "ZoneStatus": True,
+    "ZoneBypass": True,
+}
+_PREFLIGHT = ["GetDeviceCapability", "list", "GetDeviceProperties"]
+
+
+@_run
+async def test_fresh_control_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A restored grant works, but approval and capability last one command."""
+    previous = DeviceSummary.from_json(
+        {**_DEVICE_ROW, "PartitionAccess": [{"Partition": 2}]}
+    )
+    decisions: list[ControlTarget] = []
+
+    def approve(target: ControlTarget) -> bool:
+        decisions.append(target)
+        assert target.device.has_partition_access(1)
+        assert target.names.zone_names == {"1": "Gate"}
+        assert "Gate" not in repr(target)
+        return target.capability.away_arm
+
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["GetDeviceCapability"] = [
+            _CONTROL_CAP,
+            {**_CONTROL_CAP, "AwayArm": False},
+        ]
+        cloud.replies["PartitionStatusAll"] = [
+            [{"Partition": 1, "Alarmed": False, "AwayArmed": True}]
+        ]
+        state = await client.set_partition_mode(
+            previous, _CODE, mode="away", approve_target=approve
+        )
+        assert state.away_armed
+        assert cloud.calls == [
+            "Token",
+            *_PREFLIGHT,
+            "Open",
+            "PartitionStatusAll",
+            "Close",
+        ]
+        cloud.calls.clear()
+        with pytest.raises(CommandRejectedError):
+            await client.set_partition_mode(
+                previous, _CODE, mode="away", approve_target=approve
+            )
+        assert cloud.calls == _PREFLIGHT
+        assert len(decisions) == 2 and not client.panel_session_pending(42)
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+@_run
+async def test_control_target_cannot_grant_access(
+    monkeypatch: pytest.MonkeyPatch, bypass: bool
+) -> None:
+    """Even accidental mutation inside the callback cannot override a denial."""
+    decisions: list[int] = []
+
+    def approve(target: ControlTarget) -> bool:
+        assert not target.device.has_partition_access(1)
+        decisions.append(target.device.device_id)
+        target.device.partition_access.clear()
+        return True
+
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["GetDeviceCapability"] = [_CONTROL_CAP]
+        cloud.replies["list"] = [
+            [{**_DEVICE_ROW, "PartitionAccess": [{"Partition": 2}]}]
+        ]
+        request = (
+            client.set_zone_bypass_verified(
+                _DEVICE, _CODE, zone=1, bypass=True, approve_target=approve
+            )
+            if bypass
+            else client.set_partition_mode(
+                _DEVICE, _CODE, mode="away", approve_target=approve
+            )
+        )
+        with pytest.raises(CommandRejectedError):
+            await request
+        assert decisions == [42] and cloud.calls == ["Token", *_PREFLIGHT]
+        assert not client.panel_session_pending(42)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [_DEVICE_ROW, _DEVICE_ROW],
+        [{**_DEVICE_ROW, "SerialNo": "changed"}],
+        [{**_DEVICE_ROW, "DeviceTypeId": 8}],
+    ],
+)
+@_run
+async def test_control_approval_needs_one_identity(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]
+) -> None:
+    """Never offer ambiguous or changed identities to the policy callback."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["GetDeviceCapability"] = [_CONTROL_CAP]
+        cloud.replies["list"] = [rows]
+        with pytest.raises(PanelIdentityError):
+            await client.set_partition_mode(
+                replace(_DEVICE, serial_no="original"),
+                _CODE,
+                mode="away",
+                approve_target=lambda _: pytest.fail("unexpected approval"),
+            )
+        assert "Open" not in cloud.calls and not client.panel_session_pending(42)
+
+
+@_run
+async def test_cancel_control_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling metadata does not leave a pending Open or hold the lock."""
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        cloud.replies["GetDeviceCapability"] = [_CONTROL_CAP, _CONTROL_CAP]
+        cloud.pause_at = "GetDeviceProperties"
+        task = asyncio.create_task(
+            client.set_partition_mode(
+                _DEVICE, _CODE, mode="away", approve_target=lambda _: True
+            )
+        )
+        await cloud.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cloud.resume.set()
+        assert not client.panel_session_pending(42)
+        state = await client.set_zone_bypass_verified(
+            _DEVICE, _CODE, zone=1, bypass=False, approve_target=lambda _: True
+        )
+        assert not state.bypassed
+        assert cloud.calls == [
+            "Token",
+            *_PREFLIGHT,
+            *_PREFLIGHT,
+            "Open",
+            "ZoneStatus",
+            "Close",
+        ]
+
+
+@pytest.mark.parametrize("scoped_first", [True, False])
+@_run
+async def test_shared_poll_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, scoped_first: bool
+) -> None:
+    """Both read paths share confirmed telemetry and the uncertain-Close guard."""
+    cap = DeviceCapability.from_json(_CONTROL_CAP)
+    async with _server(monkeypatch, interval=300) as (cloud, client):
+
+        async def poll(scoped: bool) -> bool:
+            if scoped:
+                view = await client.read_panel(
+                    _DEVICE, _CODE, capability=cap, partition=1
+                )
+                return view.primary.communicator_cached
+            observation = await client.read_snapshot(_DEVICE, _CODE, capability=cap)
+            return observation.communicator_cached
+
+        assert not await poll(scoped_first)
+        assert await poll(not scoped_first)
+        assert cloud.calls.count("ComStatus") == 1
+        assert cloud.calls.count("Open") == cloud.calls.count("Close") == 2
+        cloud.now += 301
+        cloud.replies["Close"] = [web.Response(status=503)]
+        with pytest.raises(PanelSessionError):
+            await poll(scoped_first)
+        assert client.panel_session_pending(42)
+        assert cloud.calls.count("ComStatus") == 2
+        cloud.calls.clear()
+        with pytest.raises(PanelSessionError):
+            await poll(not scoped_first)
+        assert not cloud.calls

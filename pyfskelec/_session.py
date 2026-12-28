@@ -11,13 +11,14 @@ import math
 from typing import Any
 
 from ._protocol import _CLOSE_CONNECTION, _OPEN_CONNECTION, _parse_panel_object
+from ._values import _panel_flag
 from .exceptions import (
     ArmMEAuthError,
     ArmMERequestError,
     PanelOpenRejectedError,
     PanelSessionError,
 )
-from .models import DeviceOpenInfo, OperationResult, _panel_flag
+from .models import DeviceOpenInfo, OperationResult
 
 
 class PanelSessions:

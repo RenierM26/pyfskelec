@@ -4,6 +4,13 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Let async verified controls refresh target metadata and apply a caller's
+  policy under the command lock with one capability lookup. Keep default
+  behavior for callers that do not supply an approval callback.
+- Share the async poll lifecycle and index confirmed zone links per view.
+  Separate HTTP transports, scoped reads and device models internally while
+  preserving existing import paths.
+
 - Return a compatible PanelView from read_panel. Resolve scoped status,
   named Stay flags, supported modes, zone membership and bypass eligibility
   locally. Share HTTPS identity checks and expose a Wi-Fi scan dispatch trace.
