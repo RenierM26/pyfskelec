@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.9](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.9) — 2026-12-28
+
 - Read optional HTTPS zone assignments in an existing snapshot session.
   Keep explicit membership separate from activity and preserve one-based
   zone numbers, unknown links and confirmed empty partitions.
