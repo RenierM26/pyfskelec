@@ -42,7 +42,7 @@ lint = [
     "codespell",
     "mypy==2.5.0",
     "pip-audit",
-    "pylint==4.2.0",
+    "pylint==4.2.1",
     "pyright",
     "ruff==0.17.8",
     "types-requests",
