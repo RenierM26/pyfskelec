@@ -815,3 +815,62 @@ def test_armme_validates_suffix_consent(broker_client: Mock) -> None:
     with pytest.raises(ValueError, match="boolean"):
         next(watcher)
     broker_client.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["loop", "disconnect"])
+def test_armme_stop_does_not_hide_network_loss(broker_client: Mock, phase: str) -> None:
+    """A loss detected before or during shutdown must reach the subscriber."""
+    stop = Event()
+
+    def lose_connection(_: float) -> MQTTErrorCode:
+        if phase == "loop":
+            stop.set()
+        return mqtt.MQTT_ERR_CONN_LOST
+
+    if phase == "disconnect":
+        broker_client.disconnect.side_effect = stop.set
+    _drive(
+        broker_client,
+        [*_start(broker_client), _frame(broker_client, _PST), lose_connection],
+    )
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        reconnect_delay=0.001,
+        stop_event=stop,
+    )
+    assert next(watcher).available
+    assert [update.snapshot for update in watcher] == [None]
+    assert stop.is_set()
+    broker_client.disconnect.assert_called_once()
+    broker_client.connect.assert_called_once()
+    assert broker_client.publish.call_count == 3
+
+
+def test_armme_stop_during_refusal(broker_client: Mock) -> None:
+    """A refusal in the final broker read is not a healthy shutdown."""
+    stop = Event()
+
+    def refuse() -> None:
+        stop.set()
+        _message(broker_client, b'{"CON":{"STA":false,"ERR":5}}', topic=f"{_OUT}/Panel")
+
+    _drive(
+        broker_client,
+        [*_start(broker_client), _frame(broker_client, _PST), _step(refuse)],
+    )
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        stop_event=stop,
+    )
+    assert next(watcher).available
+    with pytest.raises(ArmMERequestError):
+        next(watcher)
+    assert stop.is_set()
+    broker_client.disconnect.assert_called_once()
+    assert broker_client.publish.call_count == 3

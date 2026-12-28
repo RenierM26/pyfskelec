@@ -204,8 +204,7 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             wait = min(wait, remaining)
 
         connected = _poll(client, wait)
-        if stop.is_set():
-            break
+        # A stop requested during the blocking read must not erase its outcome.
         if subscription.error is not None:
             raise ArmMERequestError(subscription.error)
         if not connected:
@@ -215,6 +214,8 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
                 )
             return True
 
+        if stop.is_set():
+            break
         if not subscription.ready:
             continue
         if subscription.session is not None:
@@ -250,7 +251,9 @@ def _stream[State: (PanelSnapshot, ArmMEMqttSnapshot)](
     finally:
         with suppress(OSError):
             client.disconnect()
-    if disconnected and not stop.is_set():
+    # Cleanup can race a stop request. Report the loss once; the caller
+    # still checks the stop event before attempting any reconnection.
+    if disconnected:
         yield None
 
 
@@ -411,8 +414,9 @@ def watch_armme_panel(
     panel connection every 170 seconds. Never sends alarm or settings commands.
     Only include_sim_suffix=True retains the last four digits of a reported
     ICCID. These do not establish the active SIM slot.
-    A network loss after startup yields one unavailable update. Opt in to
-    reconnect after a delay; failed startup and refusals are never retried.
+    A network loss after startup yields one unavailable update even if a
+    stop is requested during cleanup. A healthy stop ends silently. Opt in
+    to reconnect after a delay; failed startup and refusals are never retried.
     """
     if type(include_sim_suffix) is not bool:
         raise ValueError("include_sim_suffix must be a boolean")

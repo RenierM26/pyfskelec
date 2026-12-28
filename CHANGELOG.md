@@ -4,6 +4,9 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Report an MQTT disconnect even if shutdown starts during the last broker
+  read or cleanup. A normal stop remains silent and prevents reconnection.
+
 ## [0.3.7](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.7) — 2026-12-26
 
 - Add `PingResult.ping_time` without changing the legacy `sim` value.
