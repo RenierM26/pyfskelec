@@ -38,7 +38,7 @@ jobs:
           python -m coverage xml
       - name: Upload coverage report
         if: matrix.python-version == '3.14'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-coverage
           path: coverage.xml
@@ -89,7 +89,7 @@ jobs:
             --sha="$GITHUB_SHA" --ref="$GITHUB_REF" --run-id="$GITHUB_RUN_ID"
       - name: Upload the runtime dependency snapshot
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-dependencies
           path: ${{ runner.temp }}/pyfskelec-dependency-snapshot.json
