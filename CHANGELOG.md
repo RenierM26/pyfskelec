@@ -3,6 +3,8 @@
 For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskelec/releases).
 
 ## Unreleased
+- Accept `partitions` in async `read_panel()` for a narrower alarm and zone
+  read, including primary-only recovery, without changing account grants.
 
 ## [0.4.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.4.0) — 2026-12-29
 

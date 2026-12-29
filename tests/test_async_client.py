@@ -2282,3 +2282,156 @@ async def test_shared_poll_lifecycle(
         with pytest.raises(PanelSessionError):
             await poll(not scoped_first)
         assert not cloud.calls
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@_run
+async def test_primary_only_panel_scope(
+    monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    """Narrow a recovery probe without editing grants or leaking bulk siblings."""
+    async with _server(monkeypatch) as (cloud, client):
+        rows = [
+            {"Partition": n, "Alarmed": n == 2, "AwayArmed": False} for n in range(1, 9)
+        ]
+        cloud.replies["PartitionStatusAll"] = [rows]
+        cloud.replies["PartitionStatus"] = [rows[6]]
+        cloud.replies["ZoneStatus"] = [
+            [{"ZoneId": 1, "IsActive": True, "Bypassed": False}]
+        ]
+        cloud.replies["ZonePartitionStatus"] = [[{"Zone": 1, "IsInPartition": True}]]
+        grants = _SCOPED.partition_access.copy()
+        view = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            capability=_inventory_cap(bulk=bulk),
+            partition=7,
+            partitions=(7,),
+        )
+        assert view.device is _SCOPED and _SCOPED.partition_access == grants
+        assert _SCOPED.has_partition_access(2) and not view.visible_partition(2)
+        assert view.inventory and view.inventory.partitions == (7,)
+        assert view.partition(7) and not view.partition(2)
+        assert not view.primary.partitions and view.primary.partition_status(2) is None
+        assert (
+            set(view.primary.partition_statuses) == set(view.partition_statuses) == {7}
+        )
+        assert not view.extra_zones and set(view.assignments) == set(
+            view.identified_zones
+        ) == {7}
+        assert view.zone_partitions(1) == (7,)
+        assert view.zone(1) and view.zone(1, 2) is None and not view.can_bypass(2, 1)
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll" if bulk else "PartitionStatus",
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ComStatus",
+            "Close",
+        ]
+        assert all(
+            path.split("/")[7] == "7"
+            for path in cloud.paths
+            if "/PartitionStatus/" in path or "/Zone" in path
+        )
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@_run
+async def test_panel_and_zone_scopes(
+    monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    """Preserve primary-first request order and allow a narrower zone subset."""
+    async with _server(monkeypatch) as (cloud, client):
+        rows = [
+            {"Partition": n, "Alarmed": False, "AwayArmed": False} for n in range(1, 9)
+        ]
+        cloud.replies["PartitionStatusAll"] = [rows]
+        cloud.replies["PartitionStatus"] = [rows[6], rows[1], rows[3]]
+        view = await client.read_panel(
+            _DEVICE,
+            _CODE,
+            capability=_inventory_cap(bulk=bulk),
+            partition=7,
+            partitions=(4, 7, 2),
+            zone_partitions=(4, 7),
+            include_zone_assignments=False,
+        )
+        assert tuple(view.partition_statuses) == (7, 2, 4)
+        assert view.inventory and view.inventory.partitions == (2, 4, 7)
+        assert view.partition(2) and not view.partition(1)
+        assert set(view.extra_zones) == {4} and not view.assignments
+        assert view.zone(1) is None
+        assert [
+            int(p.split("/")[7]) for p in cloud.paths if "/PartitionStatus/" in p
+        ] == ([] if bulk else [7, 2, 4])
+        assert [int(p.split("/")[7]) for p in cloud.paths if "/ZoneStatus/" in p] == [
+            7,
+            4,
+        ]
+        assert cloud.calls.count("Open") == cloud.calls.count("Close") == 1
+
+
+@pytest.mark.parametrize(
+    ("selection", "zone_selection"),
+    [
+        ((), None),
+        ((2,), None),
+        ((7, 1), None),
+        ((7, 9), None),
+        ((7, 7), None),
+        ((7, True), None),
+        ((7, 2.0), None),
+        ((7, "2"), None),
+        ((7, []), None),
+        ("7", None),
+        ([7], None),
+        ((7,), (2, 7)),
+        ((7,), (2,)),
+        ((7,), ()),
+    ],
+)
+@_run
+async def test_reject_widening_panel_scope(
+    monkeypatch: pytest.MonkeyPatch, selection: Any, zone_selection: Any
+) -> None:
+    """Reject unauthorized and ambiguous probes without sending a PIN."""
+    async with _server(monkeypatch) as (cloud, client):
+        with pytest.raises(ArmMERequestError, match="scope"):
+            await client.read_panel(
+                _SCOPED,
+                _CODE,
+                capability=_inventory_cap(),
+                partition=7,
+                partitions=selection,
+                zone_partitions=zone_selection,
+            )
+        assert cloud.calls == ["Token"]
+
+
+@_run
+async def test_absent_scoped_primary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not promote a sibling or start zone reads when the scoped row is absent."""
+    async with _server(monkeypatch) as (cloud, client):
+        cloud.replies["PartitionStatusAll"] = [
+            [{"Partition": n, "Alarmed": False, "AwayArmed": False} for n in (1, 2)]
+        ]
+        view = await client.read_panel(
+            _SCOPED,
+            _CODE,
+            capability=_inventory_cap(),
+            partition=7,
+            partitions=(7,),
+        )
+        assert (
+            not view.primary.partition_available and not view.primary.partition_statuses
+        )
+        assert not view.partition_statuses and not view.assignments
+        assert cloud.calls == [
+            "Token",
+            "Open",
+            "PartitionStatusAll",
+            "ComStatus",
+            "Close",
+        ]
