@@ -310,10 +310,7 @@ class ArmMEClient(AccountAuth):
 
     def _renew_for_request(self) -> None:
         self._refresh()
-        # A valid grant can rotate the secret but leave too little time
-        # for the request. Keep the rotation and avoid a renewal loop.
-        if self._needs_refresh(time.monotonic()):
-            raise ArmMERequestError("Renewed access token expires too soon")
+        self._check_renewal(time.monotonic())
 
     def _ensure_token(self) -> None:
         if self._needs_refresh(time.monotonic()):
@@ -343,6 +340,9 @@ class ArmMEClient(AccountAuth):
                 logger.debug("401 encountered, attempting token refresh")
                 self._renew_for_request()
                 response = self._send(method, path, **kwargs)
+                if response.status_code == 401:
+                    # A persistent refusal is not a retryable snapshot outage.
+                    raise ArmMEAuthError("ArmME authentication rejected")
 
             self._ensure_status(response, method, path)
             return response

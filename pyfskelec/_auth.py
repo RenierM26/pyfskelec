@@ -97,11 +97,18 @@ class AccountAuth:
         """Return the latest secret for protected storage, not for diagnostics."""
         return self._credential
 
-    def _needs_refresh(self, now: float) -> bool:
+    def _needs_refresh(self, now: float, *, reserve: float = 0) -> bool:
         access = self._diagnostics.access_expires_at
         if self._token is None or access is None:
             raise ArmMEAuthError("Not authenticated")
-        return now + _ACCESS_MARGIN >= self._exp_ts or time() + _ACCESS_MARGIN >= access
+        margin = max(_ACCESS_MARGIN, reserve)
+        return now + margin >= self._exp_ts or time() + margin >= access
+
+    def _check_renewal(self, now: float, *, reserve: float = 0) -> None:
+        # A valid grant can rotate the secret yet leave too little time for
+        # the request. Keep that rotation and stop instead of refreshing again.
+        if self._needs_refresh(now, reserve=reserve):
+            raise ArmMERequestError("Renewed access token expires too soon")
 
     def _restore(self, credential: RefreshCredential) -> RefreshCredential:
         if not isinstance(credential, RefreshCredential):

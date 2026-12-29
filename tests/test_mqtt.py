@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from copy import deepcopy
 from dataclasses import asdict
 import re
 import socket
@@ -1406,6 +1407,50 @@ _HTTPS_DEVICE = DeviceSummary.from_json(
         "IsRest": True,
     }
 )
+
+
+@pytest.mark.parametrize("events", [False, True])
+def test_armme_copy_only_at_public_boundary(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, *, events: bool
+) -> None:
+    """Isolate nested mutable fields once per changed state, never for duplicates."""
+    copies = Mock(wraps=deepcopy)
+    monkeypatch.setattr(panel_mqtt, "deepcopy", copies)
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, _PST),
+            _frame(broker_client, _PST),
+            _frame(broker_client, _ZST),
+        ],
+    )
+    if events:
+        stream = panel_mqtt.watch_armme_events(
+            _HTTPS_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=_PIN,
+            on_subscribed=lambda _: None,
+        )
+    else:
+        stream = watch_armme_panel(
+            _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN
+        )
+    try:
+        initial = next(stream).snapshot
+        assert initial is not None
+        initial.partitions[2].additional_stay_armed.clear()
+        initial.communicator.inputs[1] = True
+        initial.partitions.clear()
+        changed = next(stream).snapshot
+        assert changed is not None
+        assert changed.zones[5].is_active
+        assert changed.partitions[2].additional_stay_armed[2] is False
+        assert changed.communicator.inputs == {}
+        assert copies.call_count == 2
+    finally:
+        stream.close()
 
 
 @pytest.mark.parametrize("pin", [None, _PIN])

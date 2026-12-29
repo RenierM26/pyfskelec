@@ -52,9 +52,13 @@ class PanelReader:
         )
 
     async def _batch_status(
-        self, capability: DeviceCapability, numbers: tuple[int, ...]
+        self,
+        capability: DeviceCapability,
+        numbers: tuple[int, ...],
+        ensure_access: Callable[[], Awaitable[None]],
     ) -> dict[int, PartitionStatus]:
         if capability.partition_all_status:
+            await ensure_access()
             rows = _parse_panel_status(
                 await self.get(self.path()),
                 PartitionStatus.from_json,
@@ -69,6 +73,8 @@ class PanelReader:
             path = single_partition_path(
                 self.device, self.pin, n, self.client_id, self.sid
             )
+            # Renewal errors affect the account, not just an optional row.
+            await ensure_access()
             try:
                 result[n] = _parse_single_partition(await self.get(path), n, self.pin)
             except ArmMERequestError as err:
@@ -97,9 +103,11 @@ class PanelReader:
         numbers: tuple[int, ...],
         limit: int | None,
         zone_partitions: tuple[int, ...] | None,
+        *,
+        ensure_access: Callable[[], Awaitable[None]],
     ) -> PanelBatch:
         """Read allowed partitions and only their requested zone feeds."""
-        statuses = await self._batch_status(capability, numbers)
+        statuses = await self._batch_status(capability, numbers, ensure_access)
         links: dict[int, ZoneAssignments | None] = {}
         zones: dict[int, tuple[ZoneStatus, ...]] = {}
         identified: dict[int, frozenset[int]] = {}
@@ -107,6 +115,7 @@ class PanelReader:
             for n in statuses:
                 if zone_partitions is not None and n not in zone_partitions:
                     continue
+                await ensure_access()
                 try:
                     zones[n], identified[n] = await self._batch_zones(capability, n)
                 except ArmMERequestError as err:

@@ -128,7 +128,7 @@ def _before_open() -> Iterator[None]:
 
 
 async def _settle[T](task: asyncio.Task[T]) -> T:
-    """Settle a dispatched panel POST before releasing the session on cancellation."""
+    """Settle a dispatched POST before releasing the client lock on cancellation."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
@@ -160,6 +160,9 @@ class AsyncArmMEClient(AccountAuth):
             raise ValueError("Require a nonnegative, finite communicator interval")
         self._session = session
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        # Reserve one request plus a chance to renew or Close. aiohttp can
+        # round a request deadline up to the next second.
+        self._panel_window = 2 * (timeout + 1)
         self._interval = communicator_interval
         self._lock = asyncio.Lock()
         super().__init__()
@@ -222,6 +225,12 @@ class AsyncArmMEClient(AccountAuth):
             return await self._refresh(self._restore(credential))
 
     async def _refresh(self, saved: RefreshCredential | None = None) -> TokenBundle:
+        # The issuer may already have retired the previous credential. Settle
+        # only this bounded exchange (including rejection/rotation), never the
+        # cancelled read or command that triggered it. The caller owns the lock.
+        return await _settle(asyncio.create_task(self._exchange_refresh(saved)))
+
+    async def _exchange_refresh(self, saved: RefreshCredential | None) -> TokenBundle:
         with self._refresh_grant(monotonic(), saved) as previous:
             return await self._authenticate(
                 {
@@ -236,25 +245,24 @@ class AsyncArmMEClient(AccountAuth):
         async with self._lock:
             return await self._refresh()
 
-    async def _renew_for_request(self) -> None:
-        await self._refresh()
-        # A valid grant can rotate the secret but leave too little time
-        # for the request. Keep the rotation and avoid a renewal loop.
-        if self._needs_refresh(monotonic()):
-            raise ArmMERequestError("Renewed access token expires too soon")
-
-    async def _ensure_token(self) -> None:
-        if self._needs_refresh(monotonic()):
-            await self._renew_for_request()
+    async def _ensure_token(self, *, panel: bool = False, force: bool = False) -> None:
+        reserve = self._panel_window if panel else 0
+        if force or self._needs_refresh(monotonic(), reserve=reserve):
+            await self._refresh()
+            self._check_renewal(monotonic(), reserve=reserve)
 
     async def _get(
-        self, path: str, *, optional: bool = False, retry_on_401: bool = True
+        self,
+        path: str,
+        *,
+        optional: bool = False,
+        retry_on_401: bool = True,
+        panel: bool = True,
     ) -> object:
         # Only idempotent reads may be retried. Never replay a panel open or close.
         for attempt in range(2):
-            if attempt:
-                # A refresh failure affects the whole session, even on an optional GET.
-                await self._renew_for_request()
+            # Renewal failure affects the whole transaction, even on an optional GET.
+            await self._ensure_token(panel=panel, force=bool(attempt))
             try:
                 status, data = await self._send("GET", path)
                 if status == 200:
@@ -271,8 +279,7 @@ class AsyncArmMEClient(AccountAuth):
 
     async def _metadata(self, path: str) -> object:
         async with self._lock:
-            await self._ensure_token()
-            return await self._get(path)
+            return await self._get(path, panel=False)
 
     async def list_devices(self) -> list[DeviceSummary]:
         """Return the devices on the authenticated account."""
@@ -286,24 +293,26 @@ class AsyncArmMEClient(AccountAuth):
         )
 
     async def _capability(self, device_id: int) -> DeviceCapability:
-        data = await self._get(f"{_CAPABILITY}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
+        data = await self._get(
+            f"{_CAPABILITY}/{DEFAULT_CLIENT_ID}/{int(device_id)}", panel=False
+        )
         return _parse_capability(data)
 
     async def get_device_capability(self, device_id: int) -> DeviceCapability:
         """Read the advertised operations and limits for one panel."""
         async with self._lock:
-            await self._ensure_token()
             return await self._capability(device_id)
 
     async def get_device_properties(self, device_id: int) -> DeviceProperties:
         """Read configuration and zone names without opening the panel."""
         async with self._lock:
-            await self._ensure_token()
             return await self._properties(device_id)
 
     async def _properties(self, device_id: int) -> DeviceProperties:
         endpoint = _PROPERTIES
-        data = await self._get(f"{endpoint}/{DEFAULT_CLIENT_ID}/{int(device_id)}")
+        data = await self._get(
+            f"{endpoint}/{DEFAULT_CLIENT_ID}/{int(device_id)}", panel=False
+        )
         if isinstance(data, dict) and data.get("Succeeded", True) is not True:
             raise ArmMERequestError("Device properties unavailable")
         return _parse_panel_object(data, DeviceProperties.from_json, endpoint)
@@ -368,7 +377,7 @@ class AsyncArmMEClient(AccountAuth):
     ) -> AsyncIterator[DeviceOpenInfo]:
         self._sessions.check(device.device_id)
         with _before_open():
-            await self._ensure_token()
+            await self._ensure_token(panel=True)
         opening = asyncio.create_task(self._open(device, code))
         cancelled = False
         try:
@@ -492,7 +501,9 @@ class AsyncArmMEClient(AccountAuth):
         self, expected: DeviceSummary, capability: DeviceCapability
     ) -> ControlTarget:
         """Resolve a single, unambiguous target without re-entering the lock."""
-        devices = _parse_devices(await self._get(f"{_DEVICES}/{DEFAULT_CLIENT_ID}"))
+        devices = _parse_devices(
+            await self._get(f"{_DEVICES}/{DEFAULT_CLIENT_ID}", panel=False)
+        )
         matches = [d for d in devices if d.device_id == expected.device_id]
         if len(matches) != 1 or not capability.matches_device(expected):
             raise PanelIdentityError("Missing or inconsistent control target")
@@ -521,7 +532,6 @@ class AsyncArmMEClient(AccountAuth):
         async with self._lock:
             self._sessions.check(device.device_id)
             with _before_open():
-                await self._ensure_token()
                 cap = await self._capability(device.device_id)
                 if approve_target is not None:
                     target = await self._control_target(device, cap)
@@ -544,6 +554,7 @@ class AsyncArmMEClient(AccountAuth):
                 )
                 if current is not None:
                     return current
+                await self._ensure_token(panel=True)
                 payload = command_payload(command, device, code, DEFAULT_CLIENT_ID, sid)
                 # Cancellation must not let Close overtake an in-flight command.
                 await _settle(
@@ -565,6 +576,8 @@ class AsyncArmMEClient(AccountAuth):
     async def _wifi_diagnostics(
         self, device: DeviceSummary, sid: str, mode: _wifi.WifiMode
     ) -> _wifi.Probe:
+        if mode != "off":
+            await self._ensure_token(panel=True)
         # Bound the whole optional sequence, not each read independently.
         deadline = asyncio.get_running_loop().time() + 8
 
@@ -619,6 +632,7 @@ class AsyncArmMEClient(AccountAuth):
         path = _assignments.assignment_path(
             device, panel_code, partition, DEFAULT_CLIENT_ID, sid
         )
+        await self._ensure_token(panel=True)
         # One optional GET in the open session, with no redirects or retries.
         try:
             status, data = await self._send("GET", path)
@@ -629,7 +643,7 @@ class AsyncArmMEClient(AccountAuth):
         return _assignments.parse_assignments(data, partition, limit)
 
     async def _batch_get(self, path: str) -> object:
-        """Do not retry or mistake an expired login for an absent secondary."""
+        """The reader checks access before entering optional-row error handling."""
         status, data = await self._send("GET", path)
         if status == 401:
             raise ArmMEAuthError("ArmME authentication rejected")
@@ -700,7 +714,13 @@ class AsyncArmMEClient(AccountAuth):
                 self._batch_get,
                 self._zone_assignments,
             )
-            return await reader.batch(capability, numbers, limit, zone_partitions)
+            return await reader.batch(
+                capability,
+                numbers,
+                limit,
+                zone_partitions,
+                ensure_access=lambda: self._ensure_token(panel=True),
+            )
 
         batch = await self._monitor(device, panel_code, wifi, read)
         return PanelView(

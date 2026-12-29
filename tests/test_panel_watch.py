@@ -255,6 +255,45 @@ def test_watch_does_not_repeat_an_unconfirmed_open(
     assert _calls(request) == [("POST", _OPEN)]
 
 
+@pytest.mark.parametrize("persistent", [True, False])
+def test_watch_status_unauthorized(
+    authorized: tuple[ArmMEClient, Mock], *, persistent: bool
+) -> None:
+    """Refresh once, then stop on another 401 or return a valid retry."""
+    client, request = authorized
+    grant = {"access_token": "fixture-access", "refresh_token": "fixture-refresh"}
+    request.side_effect = [_response(grant)]
+    client.login_password("fixture-user", "unused")
+    request.reset_mock()
+    sample = _sample()
+    denied = _response({"Message": _CODE})
+    denied.status_code = 401
+    retry = _response({"Message": _CODE})
+    retry.status_code = 401
+    request.side_effect = [
+        sample[0],
+        denied,
+        _response(grant),
+        *([retry, sample[-1]] if persistent else sample[1:]),
+    ]
+    stop = _StopAfterWaits(1)
+    watcher = client.watch_panel(_DEVICE, _CODE, stop_event=stop)
+    if persistent:
+        with pytest.raises(ArmMEAuthError) as error:
+            next(watcher)
+        assert _CODE not in str(error.value)
+    else:
+        assert next(watcher).available
+    assert not stop.delays
+    calls = _calls(request)
+    assert calls[0] == ("POST", _OPEN)
+    assert calls[2] == ("POST", "/Token")
+    assert calls[1] == calls[3]
+    assert calls[-1] == ("POST", _CLOSE)
+    assert len(calls) == (5 if persistent else 7)
+    assert client.auth_diagnostics.refreshes == 1
+
+
 def test_watch_surfaces_auth_error_without_a_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

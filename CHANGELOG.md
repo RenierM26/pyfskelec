@@ -4,6 +4,13 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Preserve rotated HTTPS credentials when an async refresh is cancelled.
+  Check access lifetime before Open and between async panel operations
+  to leave time for cleanup. A status GET still refused after one refresh
+  now stops the synchronous watcher instead of reopening the panel.
+- Avoid a redundant deep copy of each changed ArmME MQTT snapshot without
+  sharing mutable state with callers or changing provisioned MQTT feeds.
+
 - Distinguish all five MQTT 3.1.1 broker refusals with a redacted
   `MqttConnectionRefusedError`. Preserve the existing `ArmMERequestError`
   catch and message, without adding retries or changing HTTPS authentication.
