@@ -156,6 +156,7 @@ def test_connection_without_state_is_not_a_snapshot() -> None:
         {"GCM": "LTE"},
         {"GNW": "test-b"},
         {"WIC": True, "WIS": True},
+        {"ALI": 2, "WIC": True, "WIS": True},
     ],
 )
 def test_bearer_needs_one_consistent_radio_report(delta: dict[str, object]) -> None:

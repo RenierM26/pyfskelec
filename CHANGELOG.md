@@ -4,6 +4,11 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- **Breaking:** Remove `WifiDiagnostics.active_path` from both HTTPS clients.
+  Use `wifi.server_connected is True` to check the Wi-Fi server link. It does
+  not identify the active route. MQTT's `MqttCommunicatorStatus.active_path`
+  is unchanged.
+
 ## [0.3.13](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.13) — 2026-12-29
 
 - Expose the original post-connect startup deadline on the first native

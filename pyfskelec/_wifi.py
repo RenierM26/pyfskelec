@@ -21,7 +21,7 @@ SCAN = _WIFI + "Scan"
 
 @dataclass(frozen=True)
 class WifiDiagnostics:
-    """Optional telemetry. Opt-in LAN details are excluded from representations."""
+    """HTTPS Wi-Fi connectivity, not the active route. LAN details are hidden in repr."""
 
     available: bool
     enabled: bool | None
@@ -31,11 +31,6 @@ class WifiDiagnostics:
     local_ip: str | None = field(default=None, repr=False)
     gateway_ip: str | None = field(default=None, repr=False)
     netmask: str | None = field(default=None, repr=False)
-
-    @property
-    def active_path(self) -> Literal["wifi"] | None:
-        """Only a positive server link identifies a path; never guess a fallback."""
-        return "wifi" if self.server_connected is True else None
 
 
 def validate_mode(mode: WifiMode) -> None:
