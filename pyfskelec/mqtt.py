@@ -161,6 +161,22 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             return (f"{self.session.feed.output_topic}/{wildcard}",)
         return self.topics
 
+    def check_deadline(self, startup_deadline: float | None = None) -> float:
+        """Bound a broker poll or fail at the active startup or renewal deadline."""
+        deadline = startup_deadline
+        if deadline is None and self.session is not None:
+            deadline = self.session.renewal_deadline
+        if deadline is None:
+            return _LOOP_INTERVAL
+        remaining = deadline - monotonic()
+        if remaining > 0:
+            return min(_LOOP_INTERVAL, remaining)
+        if startup_deadline is None:
+            raise MqttRequestError(MqttFailureReason.RENEWAL_TIMEOUT)
+        if self.startup is not None:
+            raise ArmMEMqttInitialTimeout(self.startup)
+        raise MqttRequestError(MqttFailureReason.INITIAL_TIMEOUT)
+
     def _progress(self) -> None:
         if self.startup is None or self.session is None:
             return
@@ -195,7 +211,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             if self.startup is not None:
                 self.startup = replace(
                     self.startup,
-                    panel_request_queued=session.panel_queued,
+                    panel_request_queued=session.request is not None,
                     info_request_queued=session.info_queued,
                     settings_request_queued=session.settings_queued,
                 )
@@ -275,6 +291,10 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             )
         try:
             diagnostic = self._decode_message(message, before_request)
+        except MqttRequestError as err:
+            # Raise from the reader, not through Paho's callback logger.
+            self.error = err
+            return
         finally:
             # Count even ignored frames and a terminal negative panel reply.
             self._progress()
@@ -291,6 +311,10 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             or (message.retain and not self.accept_retained)
         ):
             return None
+        # Paho dispatches the message inside the poll. Reject an expired
+        # renewal before decoding can count a reply and clear its deadline.
+        if self.session is not None:
+            self.check_deadline()
         try:
             topic = message.topic
             if topic not in self.topics:
@@ -317,10 +341,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
                 messages_decoded=report.messages_decoded + int(snapshot is not None),
                 panel_acknowledgements=acknowledgements,
                 panel_replies=self.session.feed.panel_replies,
-                panel_request_answered=(
-                    self.session.panel_queued
-                    and self.session.feed.panel_replies > self.session.replies_at_open
-                ),
+                panel_request_answered=self.session.panel_answered,
                 messages_ack_only=report.messages_ack_only
                 + int(
                     snapshot is None
@@ -411,21 +432,14 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
         subscription.initial_deadline = deadline
     previous: State | None = None
     while not stop.is_set():
-        wait = _LOOP_INTERVAL
-        if previous is None and not subscription.listening:
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                if subscription.startup is not None:
-                    raise ArmMEMqttInitialTimeout(subscription.startup)
-                raise MqttRequestError(MqttFailureReason.INITIAL_TIMEOUT)
-            wait = min(wait, remaining)
-
-        connected = _poll(client, wait)
+        # Event listeners finish startup at SUBACK, not at the first event.
+        startup = deadline if previous is None and not subscription.listening else None
+        connected = _poll(client, subscription.check_deadline(startup))
         # A stop requested during the blocking read must not erase its outcome.
         if subscription.error is not None:
             raise subscription.error
         if not connected:
-            if previous is None and not subscription.listening:
+            if startup is not None:
                 raise MqttRequestError(MqttFailureReason.EARLY_DISCONNECT)
             return True
 
@@ -433,17 +447,9 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             break
         if not subscription.ready:
             continue
-        if (
-            previous is None
-            and not subscription.listening
-            and subscription.session is not None
-            and subscription.session.options.scope is not None
-            and subscription.startup is not None
-            and monotonic() >= deadline
-        ):
-            # A blocking poll or callback can cross the deadline. Do not
-            # send a late PIN or let a late eligible row revive startup.
-            raise ArmMEMqttInitialTimeout(subscription.startup)
+        # A blocking poll or callback can overrun its budget. Check again
+        # before sending a PIN, announcing SUBACK or yielding initial state.
+        subscription.check_deadline(startup)
         subscription.service(client, timeout, has_state=previous is not None)
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
@@ -676,6 +682,15 @@ def _request(client: mqtt.Client, topic: str, data: dict[str, object]) -> None:
         raise MqttRequestError(MqttFailureReason.REQUEST_FAILED)
 
 
+@dataclass(frozen=True, slots=True)
+class _PanelRequest:
+    """One queued open or renewal. Never keep its PIN in the tracking record."""
+
+    queued_at: float
+    replies_at_open: int
+    reply_deadline: float | None
+
+
 @dataclass
 class _ArmMESession:
     """ArmME's panel session has its own lifetime, separate from MQTT keepalive."""
@@ -683,25 +698,48 @@ class _ArmMESession:
     feed: ArmMEFeed
     panel_code: str | None = field(repr=False)
     options: _ArmMEOptions = field(repr=False)
-    panel_queued: bool = False
+    request: _PanelRequest | None = None
     info_queued: bool = False
     settings_queued: bool = False
     started: bool = False
-    last_open: float = 0.0
-    replies_at_open: int = 0
 
-    def _open(self, client: mqtt.Client) -> None:
+    @property
+    def panel_answered(self) -> bool:
+        """A valid panel frame since the latest open counts even without a change."""
+        return (
+            self.request is not None
+            and self.feed.panel_replies > self.request.replies_at_open
+        )
+
+    @property
+    def panel_pending(self) -> bool:
+        """Keep unanswered requests independent of optional progress reporting."""
+        return self.request is not None and not self.panel_answered
+
+    @property
+    def renewal_deadline(self) -> float | None:
+        """Initial opens follow startup policy; only renewals have a reply timer."""
+        if self.request is None or self.panel_answered:
+            return None
+        return self.request.reply_deadline
+
+    def _open(
+        self, client: mqtt.Client, *, renewal_timeout: float | None = None
+    ) -> None:
         topic = f"{self.feed.request_topic}/Panel"
         _request(client, topic, {"CON": {"ACT": True, "PIN": self.panel_code}})
-        self.last_open = monotonic()
-        self.replies_at_open = self.feed.panel_replies
+        now = monotonic()
+        self.request = _PanelRequest(
+            now,
+            self.feed.panel_replies,
+            None if renewal_timeout is None else now + renewal_timeout,
+        )
 
     def start(self, client: mqtt.Client) -> None:
         """Queue initial reads once, only after the full SUBACK."""
         root = self.feed.request_topic
         if self.panel_code is not None:
             self._open(client)
-            self.panel_queued = True
             _request(client, f"{root}/Panel", {"PST": {"REQ": True}})
         _request(client, f"{root}/Info", {"REQ": True})
         self.info_queued = True
@@ -712,24 +750,16 @@ class _ArmMESession:
 
     def renew(self, client: mqtt.Client, timeout: float, *, has_state: bool) -> bool:
         """Return true only when a fresh panel request was queued."""
-        if self.panel_code is None:
+        if self.request is None or not self.panel_answered:
             return False
-        if self.options.on_subscribed is not None:
-            # In event mode a radio update isn't evidence of a panel session.
-            # Stay subscribed, but never repeat an unanswered initial PIN.
-            if not self.feed.panel_replies:
-                return False
-        elif not has_state:
+        # Native feeds need visible state. A quiet event listener can
+        # renew after a positive panel reply, never on radio traffic alone.
+        if self.options.on_subscribed is None and not has_state:
             return False
-        elapsed = monotonic() - self.last_open
-        if self.feed.panel_replies == self.replies_at_open:
-            # Never send another PIN after an unconfirmed renewal.
-            if elapsed >= timeout:
-                raise MqttRequestError(MqttFailureReason.RENEWAL_TIMEOUT)
-        elif elapsed >= _PANEL_RENEW_AFTER:
-            self._open(client)
-            return True
-        return False
+        if monotonic() - self.request.queued_at < _PANEL_RENEW_AFTER:
+            return False
+        self._open(client, renewal_timeout=timeout)
+        return True
 
 
 def _validate_diagnostic_topics(topics: object) -> None:
@@ -783,7 +813,8 @@ def watch_armme_panel(  # noqa: PLR0913
     Diagnostics neither trigger publications nor establish panel readiness.
     A network loss after startup yields one unavailable update even if a
     stop is requested during cleanup. A healthy stop ends silently. Opt in
-    to reconnect after a delay; failed startup and refusals are never retried.
+    to reconnect after a delay. Never reconnect after failed startup,
+    refusal or a disconnect with a panel request still unanswered.
     """
     yield from _watch_armme(
         device.device_id,
@@ -916,5 +947,11 @@ def _watch_armme(
                 yield ArmMEMqttUpdate(
                     deepcopy(snapshot), startup=startup, initial_deadline=deadline
                 )
-        if reconnect_delay is None or stop.wait(reconnect_delay):
+        # A fresh feed would lose the outstanding request and resend its
+        # PIN. Preserve the single loss update above but never replay it.
+        if (
+            session.panel_pending
+            or reconnect_delay is None
+            or stop.wait(reconnect_delay)
+        ):
             return

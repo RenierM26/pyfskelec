@@ -686,7 +686,9 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
 - **Startup deadline.** The first state from `watch_armme_panel` on each
   connection includes `update.initial_deadline`: the SDK's original
   `time.monotonic()` deadline set when the transport connects, before
-  CONNACK and SUBACK. If local authorization filters out that state, use
+  CONNACK and SUBACK. The subscription and first eligible state must both
+  arrive before that deadline, with or without a partition filter. A late
+  SUBACK cannot start requests. If local authorization filters out a state, use
   `update.initial_deadline - time.monotonic()` as the remaining seconds
   (expire immediately if nonpositive). Do not persist this process-local
   value or restart the timer on later messages. Subsequent updates,
@@ -721,14 +723,19 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
     retained and frames seen before the initial requests were queued.
     The same message may be counted in both.
 - **Failures.** `timeout` applies separately to the socket connection, the
-  first state and each renewal reply. A rejected connection, subscription
-  or panel session, a failed request, or timeout raises `ArmMERequestError`
-  and ends the stream. No automatic retries on those errors. A lost broker
+  first state and each renewal reply. Each renewal has a fresh deadline
+  starting when it is queued. Replies at or after that deadline cannot
+  confirm the request or authorize another renewal. A rejected connection,
+  subscription or panel session, a failed request, or timeout raises
+  `ArmMERequestError` and ends the stream without retries. A lost broker
   connection after startup emits `available=False` with `snapshot=None`
-  and ends iteration by default. A positive `reconnect_delay` waits that
-  many seconds before reconnecting with a fresh state cache. The first
-  failed startup on reconnect ends iteration. There is no automatic HTTPS
-  fallback.
+  and ends iteration by default. With a positive `reconnect_delay`, the
+  watcher waits that many seconds and reconnects with a fresh state cache
+  **only** in communicator-only mode or if the latest panel request was
+  answered. Losing the connection with a renewal pending ends the stream
+  after that one unavailable update, even without an `on_progress` callback.
+  A failed startup on reconnect ends iteration. There is no automatic
+  HTTPS fallback.
 
 | Snapshot field | Meaning |
 | --- | --- |
@@ -778,8 +785,9 @@ and HTTPS state source; do not change the advertised route.
   was accepted and the initial requests were queued. It signals subscription,
   **not** state, delivery, panel access or PIN acceptance. Keep callbacks short.
 - There is **no deadline for a first event** after that point. The normal
-  connection and subscription deadlines still apply. A silent connection
-  yields nothing. Set `stop_event` to interrupt a blocked reader. Recheck
+  connection and subscription deadlines still apply. A SUBACK at or after
+  the startup deadline cannot trigger requests or `on_subscribed`. A silent
+  connection yields nothing. Set `stop_event` to interrupt a blocked reader. Recheck
   access independently of traffic and filter events to permitted targets.
 - Iteration yields `ArmMEMqttUpdate` for changes, including communicator
   reports before any panel data. A disconnect after subscription yields
