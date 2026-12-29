@@ -2003,3 +2003,69 @@ def test_mqtt_refusal_never_forwards_arbitrary_callback_text(
     assert _PASSWORD not in repr((err, vars(err)))
     broker_client.subscribe.assert_not_called()
     broker_client.publish.assert_not_called()
+
+
+def test_armme_initial_deadline_per_connection(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carry the post-connect deadline, not a fresh budget after the first row."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    first_connect, reconnect, timeout = 7.0, 40.0, 15.0
+    connected_at = iter((first_connect, reconnect))
+
+    def connect(*_args: object, **_kwargs: object) -> MQTTErrorCode:
+        clock.return_value = next(connected_at)
+        return mqtt.MQTT_ERR_SUCCESS
+
+    broker_client.connect.side_effect = connect
+    _drive(
+        broker_client,
+        [
+            _step(lambda: setattr(clock, "return_value", 9.0)),
+            *_start(broker_client),
+            _step(lambda: setattr(clock, "return_value", 16.0)),
+            _frame(broker_client, _PST),
+            _frame(broker_client, _ZST),
+            mqtt.MQTT_ERR_CONN_LOST,
+            *_start(broker_client),
+            _frame(broker_client, _PST),
+        ],
+    )
+    stream = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        timeout=timeout,
+        reconnect_delay=0.001,
+    )
+    try:
+        first = next(stream)
+        assert first.initial_deadline == first_connect + timeout
+        assert first == panel_mqtt.ArmMEMqttUpdate(first.snapshot)
+        assert "initial_deadline" not in repr(first)
+        assert next(stream).initial_deadline is None
+        lost = next(stream)
+        assert not lost.available and lost.initial_deadline is None
+        assert next(stream).initial_deadline == reconnect + timeout
+    finally:
+        stream.close()
+
+
+def test_armme_event_listener_has_no_initial_state_deadline(
+    broker_client: Mock,
+) -> None:
+    """The optional event feed already started at subscription, not first state."""
+    _drive(broker_client, [*_start(broker_client), _frame(broker_client, _PST)])
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=lambda _: None,
+    )
+    try:
+        assert next(stream).initial_deadline is None
+    finally:
+        stream.close()

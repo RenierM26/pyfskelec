@@ -140,6 +140,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
     error: ArmMERequestError | None = None
     latest: State | None = None
     startup: ArmMEMqttStartup | None = None
+    initial_deadline: float | None = None
     listening: bool = False
 
     @property
@@ -376,6 +377,8 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
     client: mqtt.Client, subscription: _Subscription[State], stop: Event, timeout: float
 ) -> Generator[State, None, bool]:
     deadline = monotonic() + timeout
+    if subscription.session and subscription.session.options.on_subscribed is None:
+        subscription.initial_deadline = deadline
     previous: State | None = None
     while not stop.is_set():
         wait = _LOOP_INTERVAL
@@ -691,7 +694,9 @@ def watch_armme_panel(
     Only include_sim_suffix=True retains the last four digits of a reported
     ICCID. These do not establish the active SIM slot.
     The first update per connection and ArmMEMqttInitialTimeout expose a
-    redacted startup summary. Pass on_diagnostic to passively observe Settings,
+    redacted startup summary. The first update also carries initial_deadline,
+    the monotonic deadline set just after connect, for local state filtering.
+    Pass on_diagnostic to passively observe Settings,
     Wifi, Request and WTT or a nonempty tuple of these in diagnostic_topics.
     The synchronous callback runs on the consuming thread; keep it short.
     Diagnostics neither trigger publications nor establish panel readiness.
@@ -813,9 +818,12 @@ def _watch_armme(
             for snapshot in stream:
                 # Keep startup frozen at the first update, even with live reports.
                 startup = subscription.startup if first else None
+                deadline = subscription.initial_deadline if first else None
                 first = False
                 if options.events.on_progress is None:
                     subscription.startup = None
-                yield ArmMEMqttUpdate(deepcopy(snapshot), startup=startup)
+                yield ArmMEMqttUpdate(
+                    deepcopy(snapshot), startup=startup, initial_deadline=deadline
+                )
         if reconnect_delay is None or stop.wait(reconnect_delay):
             return
