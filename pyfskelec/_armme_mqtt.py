@@ -128,10 +128,17 @@ class ArmMEMqttStartup:
 
 @dataclass(frozen=True)
 class ArmMEMqttUpdate:
-    """One changed state, or a lost connection when snapshot is None."""
+    """One changed state, or a lost connection when snapshot is None.
+
+    The first native state carries the original time.monotonic() deadline
+    for consumers that need to filter it. This is not a wall-clock time.
+    """
 
     snapshot: ArmMEMqttSnapshot | None
     startup: ArmMEMqttStartup | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
+    initial_deadline: float | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
 

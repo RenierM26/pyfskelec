@@ -627,6 +627,14 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   Both ArmME watchers isolate each delivered snapshot from the internal
   state, including nested dictionaries. This is a stream of changes, not
   a complete inventory or an event log.
+- **Startup deadline.** The first state from `watch_armme_panel` on each
+  connection includes `update.initial_deadline`: the SDK's original
+  `time.monotonic()` deadline set when the transport connects, before
+  CONNACK and SUBACK. If local authorization filters out that state, use
+  `update.initial_deadline - time.monotonic()` as the remaining seconds
+  (expire immediately if nonpositive). Do not persist this process-local
+  value or restart the timer on later messages. Subsequent updates,
+  disconnects and `watch_armme_events` have `initial_deadline=None`.
 - **Startup diagnostics.** The first update on each connection includes
   `update.startup` (an `ArmMEMqttStartup`); subsequent updates have
   `startup=None`. If the first state times out, catch

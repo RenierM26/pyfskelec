@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Expose the original post-connect startup deadline on the first native
+  ArmME MQTT state per connection. Consumers filtering that state can
+  wait for an authorized reading without shortening or restarting the timeout.
+
 ## [0.3.12](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.12) — 2026-12-29
 
 - Preserve rotated HTTPS credentials when an async refresh is cancelled.
