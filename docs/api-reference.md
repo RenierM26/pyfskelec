@@ -254,9 +254,18 @@ each request, not the whole poll. There is no background task or timer.
   connect for Close allows further socket attempts, after 1, 2, 4 and 8
   seconds, all within the original timeout. TLS validation failures,
   ambiguous timeouts and HTTP errors do not trigger these retries.
-- Await `read_panel(device, panel_code, *, capability, partition, names=None, include_zone_assignments=True, zone_partitions=None, wifi="off")`
-  to read all assigned alarm states in one guarded session. Use
+- Await `read_panel(device, panel_code, *, capability, partition, names=None, include_zone_assignments=True, partitions=None, zone_partitions=None, wifi="off")`
+  to read assigned alarm states in one guarded session. Use
   `batch.primary.partition_statuses` for observed states by original number.
+  By default all assigned partitions are included. Set `partitions=(7,)`
+  with `partition=7` to probe only the primary during recovery. This limits
+  the returned inventory, alarm rows and zone sources, not the device's
+  original grants or roles. On the bulk route the server can still send
+  all rows; only selected rows are retained. On the individual route only
+  selected partitions are requested. As with partial grants, a narrowed
+  view requires positive membership when assignment reporting is supported.
+  Supply distinct, granted integers including the primary. A separate
+  `zone_partitions` selection must be a subset of `partitions`.
   A failed login during a partition or zone read ends the batch without a
   retry. Zone status and membership default to all reporting partitions.
   To narrow those reads, supply a tuple of distinct, authorized integer

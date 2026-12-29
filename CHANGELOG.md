@@ -3,6 +3,8 @@
 For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskelec/releases).
 
 ## Unreleased
+- Accept `partitions` in async `read_panel()` for a narrower alarm and zone
+  read, including primary-only recovery, without changing account grants.
 
 - Classify MQTT watcher failures without parsing messages. Expose live
   per-connection panel reply counts and pending/answered status for the

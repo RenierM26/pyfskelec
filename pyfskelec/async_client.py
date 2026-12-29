@@ -118,6 +118,19 @@ __all__ = [
 _CLOSE_DELAYS = (1, 2, 4, 8)
 
 
+def _valid_scope(
+    selection: tuple[int, ...], allowed: tuple[int, ...], primary: int
+) -> bool:
+    """Reject malformed or widening selections before opening a panel session."""
+    return (
+        type(selection) is tuple
+        and len(selection) <= len(allowed)
+        and all(type(n) is int and n in allowed for n in selection)
+        and primary in selection
+        and len(set(selection)) == len(selection)
+    )
+
+
 @contextmanager
 def _before_open() -> Iterator[None]:
     """Only preparation failed; the panel transaction has not started."""
@@ -660,6 +673,7 @@ class AsyncArmMEClient(AccountAuth):
         partition: int,
         names: DeviceConfigNames | None = None,
         include_zone_assignments: bool = True,
+        partitions: tuple[int, ...] | None = None,
         zone_partitions: tuple[int, ...] | None = None,
         wifi: _wifi.WifiMode = "off",
     ) -> PanelView:
@@ -670,9 +684,10 @@ class AsyncArmMEClient(AccountAuth):
         Missing secondary reports are unavailable, never filled from another
         target. Caller supplies a freshly verified device and capability.
 
-        By default read zones for every reporting partition. Pass a tuple
-        of distinct granted numbers including the primary to limit zone
-        status and membership requests, without filtering alarm states.
+        By default read all assigned partitions. Use partitions to narrow
+        alarm and zone reads, and zone_partitions to further limit just
+        zone and membership requests. Each selection must include the
+        primary and contain only distinct, granted partition numbers.
         """
         _wifi.validate_mode(wifi)
         inventory = panel_inventory(device, capability, names)
@@ -684,15 +699,16 @@ class AsyncArmMEClient(AccountAuth):
             or not valid_panel_code(panel_code)
         ):
             raise ArmMERequestError("Unavailable HTTPS panel scope")
-        if zone_partitions is not None and (
-            type(zone_partitions) is not tuple
-            or len(zone_partitions) > len(inventory.partitions)
-            or any(
-                type(n) is not int or n not in inventory.partitions
-                for n in zone_partitions
+        if partitions is not None:
+            if not _valid_scope(partitions, inventory.partitions, partition):
+                raise ArmMERequestError("Unavailable HTTPS panel scope")
+            # Narrow the view and reads, never the device's real grants or roles.
+            inventory = replace(
+                inventory,
+                partitions=tuple(n for n in inventory.partitions if n in partitions),
             )
-            or partition not in zone_partitions
-            or len(set(zone_partitions)) != len(zone_partitions)
+        if zone_partitions is not None and not _valid_scope(
+            zone_partitions, inventory.partitions, partition
         ):
             raise ArmMERequestError("Unavailable HTTPS zone scope")
         limit = _assignments.assignment_limit(
