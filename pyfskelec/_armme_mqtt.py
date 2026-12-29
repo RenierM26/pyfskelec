@@ -100,7 +100,7 @@ class ArmMEMqttSnapshot:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArmMEMqttStartup:
-    """Observed milestones up to the first usable state or its deadline."""
+    """Immutable connection milestones and counters at one point in time."""
 
     connack_accepted: bool = False
     suback_accepted: bool = False
@@ -110,11 +110,20 @@ class ArmMEMqttStartup:
     messages_before_request: int = 0
     messages_decoded: int = 0
     messages_diagnostic: int = 0
+    panel_request_queued: bool = False
+    settings_request_queued: bool = False
+    panel_acknowledgements: int = 0
+    messages_ack_only: int = 0
 
     @property
     def messages_ignored(self) -> int:
-        """Frames yielding neither a usable snapshot nor a diagnostic."""
-        return self.messages_received - self.messages_decoded - self.messages_diagnostic
+        """Count non-deliveries, without double counting a CON with new state."""
+        return (
+            self.messages_received
+            - self.messages_decoded
+            - self.messages_diagnostic
+            - self.messages_ack_only
+        )
 
 
 @dataclass(frozen=True)
@@ -357,9 +366,10 @@ class ArmMEFeed:
         self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
         self.panel_replies = 0
+        self.panel_acknowledgements = 0
         self._wait_for_panel = panel and wait_for_panel
         self.request_topic = f"Dev/ArmMe/v1/In/{serial}"
-        root = f"Dev/ArmMe/v1/Out/{serial}"
+        self.output_topic = root = f"Dev/ArmMe/v1/Out/{serial}"
         self.topics: tuple[str, ...] = (f"{root}/Status", f"{root}/Info")
         if panel:
             self.topics += (f"{root}/Panel",)
@@ -393,11 +403,10 @@ class ArmMEFeed:
             if topic.endswith("/Panel"):
                 new = _panel(old, data)
                 # A renewal can be acknowledged without a change of state.
-                if (
-                    data.get("PST")
-                    or data.get("ZST")
-                    or data.get("CON", {}).get("STA") is True
-                ):
+                acknowledged = data.get("CON", {}).get("STA") is True
+                if acknowledged:
+                    self.panel_acknowledgements += 1
+                if data.get("PST") or data.get("ZST") or acknowledged:
                     self.panel_replies += 1
             elif topic.endswith("/Status"):
                 new = replace(old, communicator=_status(old.communicator, data))

@@ -533,8 +533,9 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   - `messages_received` counts message callbacks. `messages_decoded` counts
     callbacks yielding usable snapshots; `messages_diagnostic` counts
     diagnostic reports delivered to the optional callback.
-    `messages_ignored` counts the rest, including changes that are
-    insufficient for an initial panel snapshot.
+    `messages_ack_only` counts positive panel acknowledgements without
+    a usable snapshot. `messages_ignored` counts the rest, including
+    changes insufficient for an initial panel snapshot.
   - `messages_retained` and `messages_before_request` count frames marked
     retained and frames seen before the initial requests were queued.
     The same message may be counted in both.
@@ -583,8 +584,8 @@ ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
 
 ### Event listener alongside HTTPS
 
-`watch_armme_events(device, *, email, password, panel_code, on_subscribed, timeout=15, stop_event=None, on_diagnostic=None, diagnostic_topics=None)`
-uses the same secure broker, exact topics and read-only requests as above
+`watch_armme_events(device, *, email, password, panel_code, on_subscribed, timeout=15, stop_event=None, on_diagnostic=None, diagnostic_topics=None, options=None)`
+defaults to the same secure broker, exact topics and read-only requests as above
 for a **separately authorized** connection alongside HTTPS. It accepts only
 an enabled HTTPS device explicitly marked `IsRest=true`. Check
 `armme_mqtt_serial(device, alongside_https=True)` and verify the canonical
@@ -606,6 +607,29 @@ and HTTPS state source; do not change the advertised route.
   initial PIN is never repeated. After confirmation, renewals still require
   a timely reply or the reader stops. A radio report or passive diagnostic
   cannot authorize a renewal.
+
+Pass `options=ArmMEMqttEventOptions(...)` to change the event listener only:
+
+- `on_progress=callback` receives immutable, cumulative `ArmMEMqttStartup`
+  reports on the reader thread as broker acknowledgements, request queues
+  and message counts change. Keep it short. The first update's `startup`
+  remains a snapshot. `panel_request_queued`, `info_request_queued` and
+  `settings_request_queued` mean **queued locally**, not delivered.
+- `panel_acknowledgements` counts observed valid positive Panel CON replies,
+  even without a state change. These reports are shared by communicator,
+  not correlated with this client's PIN. They do not yield a state update.
+  A frame containing both a CON and a change counts once as decoded;
+  `messages_ack_only` counts acknowledgements with no new snapshot.
+  `messages_ignored` excludes both kinds of acknowledgement and recognized
+  diagnostic reports. It includes duplicates, retained and unselected frames.
+- `wildcard="+"` or `wildcard="#"` requests a single one-level or multi-level
+  filter under this serial's output path. This can receive more traffic,
+  including Panel traffic in communicator mode. Only exact, selected names
+  can reach the decoder. Other messages affect counts only. Default `None`
+  requests exact topics. There is no automatic fallback after refusal.
+- `request_settings=True` queues one read-only Settings request after Info
+  on startup. It requires an `on_diagnostic` callback with Settings included.
+  The default is passive. Neither option changes native state monitoring.
 
 ### Optional ArmME diagnostic topics
 
@@ -638,14 +662,15 @@ short label, never the broker path. Only these fields are projected:
 Both ArmME 5.2.9 Android message handlers distinguish these routes.
 This is static client evidence plus synthetic message replay, not proof
 that a particular broker allows these subscriptions or sends messages
-without an explicit request. No active Wi-Fi scan or settings fetch is sent.
+without an explicit request. No Wi-Fi scan is sent. Only the explicit
+event option above adds a settings read.
 
 Retained, premature and unrelated messages are filtered out. A callback
 can run before the first snapshot or for repeated identical messages.
 It runs on the thread iterating the watcher; keep it short. A callback
 exception stops the stream with a generic `ArmMERequestError`. Diagnostics
 do not count as initial state, panel replies or renewal acknowledgements.
-The initial timeout still applies even if diagnostics arrive.
+For state monitoring the initial timeout still applies even if diagnostics arrive.
 
 ### Separately provisioned feed
 
