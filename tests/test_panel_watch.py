@@ -368,7 +368,9 @@ def test_wifi_snapshot(authorized: tuple[ArmMEClient, Mock]) -> None:
     ]
     snapshot = client.read_snapshot(_DEVICE, _CODE, wifi="signal")
     assert snapshot.wifi and snapshot.wifi.signal_bars == 1
-    assert snapshot.wifi.active_path == "wifi"
+    assert snapshot.wifi.router_connected is True
+    assert snapshot.wifi.server_connected is True
+    assert not hasattr(snapshot.wifi, "active_path")
     assert "fixture-ssid" not in repr(snapshot)
     sid = _calls(request)[1][1].rsplit("/", 1)[-1]
     assert _calls(request)[4:] == [
@@ -455,7 +457,7 @@ def test_network_modes_and_sim_signals(
     ]
     snap = client.read_snapshot(_DEVICE, _CODE, wifi="full" if full else "network")
     assert (snap.signal_sim1, snap.signal_sim2) == (0.0, 64.5)
-    assert snap.wifi and snap.wifi.active_path == "wifi"
+    assert snap.wifi and snap.wifi.server_connected is True
     assert (snap.wifi.local_ip, snap.wifi.gateway_ip, snap.wifi.netmask) == tuple(
         addresses.values()
     )
@@ -493,7 +495,8 @@ def test_network_timeout_still_closes(
     ]
     snap = client.read_snapshot(_DEVICE, _CODE, wifi="network")
     assert snap.signal_sim1 is snap.signal_sim2 is None
-    assert snap.wifi and snap.wifi.active_path == "wifi" and snap.wifi.local_ip is None
+    assert snap.wifi and snap.wifi.server_connected is True
+    assert snap.wifi.local_ip is None
     assert request.call_count == 9 and _calls(request)[-1] == ("POST", _CLOSE)
 
 
@@ -509,7 +512,7 @@ def test_wifi_legacy_settings_snapshot(authorized: tuple[ArmMEClient, Mock]) -> 
         base[-1],
     ]
     data = client.read_snapshot(_DEVICE, _CODE, wifi="status")
-    assert data.wifi and data.wifi.active_path == "wifi"
+    assert data.wifi and data.wifi.server_connected is True
     assert _calls(request)[-1] == ("POST", _CLOSE)
     assert request.call_count == 8
 

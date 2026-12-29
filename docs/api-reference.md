@@ -390,11 +390,17 @@ Status mode does not request IP addresses, network names or scans.
 
 `snapshot.wifi` is a `WifiDiagnostics` value or `None` if unsupported by the
 reply. It holds `available`, `enabled`, `router_connected`, `server_connected`
-and `signal_bars`. A confirmed server link indicates `active_path == "wifi"`,
-not that other radios are idle. A failed check is ambiguous: the unconfirmed
-value is `None`, not a disconnect or cellular fallback. SIM signal levels,
-the numeric Network property and `snapshot.sigfox_enabled` do not tell you
-which SIM or other radio is in use. The optional Sigfox flag comes from Open.
+and `signal_bars`. HTTPS reports connectivity, not which radio carries
+traffic. An unconfirmed link is `None`, not proof of a disconnect or cellular
+fallback. SIM signal levels, the numeric Network property and
+`snapshot.sigfox_enabled` do not identify the route either. The optional
+Sigfox flag comes from Open.
+
+**Migration:** `WifiDiagnostics.active_path` was removed. To check the
+Wi-Fi server link, replace `wifi.active_path == "wifi"` with
+`wifi.server_connected is True` after checking that `wifi` is not `None`.
+For an explicit route indication, only ArmME MQTT provides
+`MqttCommunicatorStatus.active_path`.
 
 `snapshot.wifi_report` is a `WifiReport` of three independent `WifiOutcome`
 values: `status` (association and server link), `network` (LAN details),

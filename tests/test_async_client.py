@@ -1054,7 +1054,7 @@ async def test_wifi_wire_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
             }
         assert snapshot.sigfox_enabled is False
         assert snapshot.wifi and snapshot.wifi.signal_bars == 2
-        assert snapshot.wifi.active_path == "wifi"
+        assert snapshot.wifi.server_connected is True
         assert all(
             s not in repr(snapshot)
             for s in ("fixture-network", "other-network", _PASSWORD)
@@ -1136,7 +1136,7 @@ async def test_wifi_partial(
     server: bool | None,
     level: int | None,
 ) -> None:
-    """Keep verified readings but never infer cellular, a zero level or a stale path."""
+    """Keep verified readings without inferring a route or a zero signal level."""
     async with _server(monkeypatch) as (cloud, client):
         _wifi_replies(cloud)
         cloud.replies[op] = [reply]
@@ -1147,7 +1147,7 @@ async def test_wifi_partial(
             snap.wifi.server_connected,
             snap.wifi.signal_bars,
         ) == (router, server, level)
-        assert snap.wifi.active_path == ("wifi" if server else None)
+        assert not hasattr(snap.wifi, "active_path")
         assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:calls], "Close"]
 
 
@@ -1197,7 +1197,7 @@ async def test_wifi_timeout_preserves_alarm(monkeypatch: pytest.MonkeyPatch) -> 
         finally:
             cloud.resume.set()
         assert data.partitions and data.wifi and data.wifi.router_connected
-        assert data.wifi.active_path is None and data.wifi.server_connected is None
+        assert data.wifi.server_connected is None
         assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI[:3], "Close"]
 
 
@@ -1279,7 +1279,8 @@ async def test_unusable_network_info_keeps_signal_and_link(
             {**_LAN, **bad} if isinstance(bad, dict) else bad
         ]
         result = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
-        assert result.partitions and result.wifi and result.wifi.active_path == "wifi"
+        assert result.partitions and result.wifi
+        assert result.wifi.server_connected is True
         assert result.wifi.signal_bars == 2
         assert (
             result.wifi.local_ip
@@ -1338,7 +1339,7 @@ async def test_full_without_link_skips_addresses(
         cloud.replies["LinkStatus"] = [{"Succeeded": False}]
         snap = await client.read_snapshot(_DEVICE, _CODE, wifi="full")
         assert snap.wifi and snap.wifi.signal_bars == 2
-        assert snap.wifi.active_path is None and snap.wifi.local_ip is None
+        assert snap.wifi.server_connected is None and snap.wifi.local_ip is None
         assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
 
 
@@ -1389,7 +1390,7 @@ async def test_wifi_legacy_settings(
         cloud.replies["ComSettingsStatus"] = [[row]]
         data = await client.read_snapshot(_DEVICE, _CODE, wifi="signal")
         assert data.wifi and data.wifi.signal_bars == 2
-        assert data.wifi.active_path == "wifi"
+        assert data.wifi.server_connected is True
         assert cloud.calls == ["Token", *_POLL[:-1], *_WIFI, "Close"]
 
 
@@ -1563,7 +1564,7 @@ async def test_wifi_diagnostic_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
             cloud.resume.set()
         assert data.wifi_report.status == "timeout"
         assert data.wifi and data.wifi.router_connected
-        assert data.wifi.active_path is None and cloud.calls[-1] == "Close"
+        assert data.wifi.server_connected is None and cloud.calls[-1] == "Close"
 
 
 @_run
