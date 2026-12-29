@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Classify MQTT watcher failures without parsing messages. Expose live
+  per-connection panel reply counts and pending/answered status for the
+  latest open or renewal on native and event subscriptions.
+
 ## [0.4.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.4.0) — 2026-12-29
 
 - **Breaking:** Remove `WifiDiagnostics.active_path` from both HTTPS clients.
