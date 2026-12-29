@@ -1391,3 +1391,421 @@ def test_armme_diagnostics_malformed_then_valid(broker_client: Mock) -> None:
     assert [r.topic for r in reports] == ["Request", "WTT"]
     assert reports[1].sections == ("CMD",)
     assert "private" not in repr(reports)
+
+
+_HTTPS_DEVICE = DeviceSummary.from_json(
+    {
+        "DeviceId": 42,
+        "DeviceTypeId": 7,
+        "SerialNo": "00098765",
+        "Enabled": True,
+        "IsRest": True,
+    }
+)
+
+
+@pytest.mark.parametrize("pin", [None, _PIN])
+def test_quiet_event_subscription(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, pin: str | None
+) -> None:
+    """Wait for arbitrarily late diagnostics and radio events without resending the PIN."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    ready: list[panel_mqtt.ArmMEMqttStartup] = []
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=3 + int(pin is not None)),
+            _step(lambda: setattr(clock, "return_value", 3600.0)),
+            _frame(broker_client, b"{}", "Request"),
+            _frame(broker_client, b'{"GSS":18}', "Status"),
+            _step(lambda: setattr(clock, "return_value", 7200.0)),
+            _frame(broker_client, b'{"FWV":"1.2"}', "Info"),
+            mqtt.MQTT_ERR_CONN_LOST,
+        ],
+    )
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=pin,
+        on_subscribed=ready.append,
+        on_diagnostic=reports.append,
+        diagnostic_topics=("Request",),
+    )
+    first, second, lost = list(stream)
+    (ack,) = ready
+    assert ack.connack_accepted and ack.suback_accepted and ack.info_request_queued
+    assert ack.messages_received == 0
+    assert first.snapshot and first.snapshot.communicator.gsm_signal_strength == 18
+    assert first.startup and first.startup.messages_diagnostic == len(reports) == 1
+    assert second.snapshot and second.snapshot.communicator.firmware_version == "1.2"
+    assert not lost.available and lost.startup is None
+    assert broker_client.publish.call_count == (3 if pin else 1)
+    assert broker_client.connect_timeout == 15
+    broker_client.disconnect.assert_called_once()
+
+
+def test_late_alarm_event(broker_client: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An alarm can be the very first message, after the old state deadline."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    ready = Mock()
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _step(lambda: setattr(clock, "return_value", 90.0)),
+            _frame(broker_client, _PST),
+        ],
+    )
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready,
+    )
+    update = next(stream)
+    assert update.snapshot and update.snapshot.partitions[2].alarmed
+    assert broker_client.publish.call_count == 3
+    ready.assert_called_once()
+    stream.close()
+    broker_client.disconnect.assert_called_once()
+
+
+def test_quiet_panel_renewal(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A positive panel reply allows renewal, but a missed renewal is still terminal."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, b'{"CON":{"STA":true}}'),
+            _step(lambda: setattr(clock, "return_value", 171.0)),
+            _step(lambda: setattr(clock, "return_value", 187.0)),
+        ],
+    )
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=Mock(),
+    )
+    with pytest.raises(ArmMERequestError, match="renewing"):
+        next(stream)
+    assert broker_client.publish.call_count == 4
+    broker_client.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("connect", [False, True])
+def test_events_require_broker_acceptance(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, connect: bool
+) -> None:
+    """Missing connection or subscription acknowledgement cannot start an idle listener."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    ready = Mock()
+    steps = _start(broker_client)[: int(connect)]
+    _drive(broker_client, [*steps, _step(lambda: setattr(clock, "return_value", 16.0))])
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready,
+    )
+    with pytest.raises(panel_mqtt.ArmMEMqttInitialTimeout) as exc:
+        next(stream)
+    assert exc.value.startup.connack_accepted is connect
+    assert not exc.value.startup.suback_accepted
+    ready.assert_not_called()
+    broker_client.publish.assert_not_called()
+    broker_client.disconnect.assert_called_once()
+
+
+def test_events_lost_before_data(broker_client: Mock) -> None:
+    """An accepted quiet stream reports a disconnect even before a first snapshot."""
+    ready = Mock()
+    _drive(broker_client, [*_start(broker_client), mqtt.MQTT_ERR_CONN_LOST])
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready,
+    )
+    (lost,) = list(stream)
+    assert not lost.available
+    ready.assert_called_once()
+    broker_client.connect.assert_called_once()
+    broker_client.disconnect.assert_called_once()
+
+
+def test_events_clean_stop_before_data(broker_client: Mock) -> None:
+    """Cancellation does not invent status or connection loss."""
+    stop = Event()
+    _drive(broker_client, [*_start(broker_client), _step(stop.set)])
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=Mock(),
+        stop_event=stop,
+    )
+    assert list(stream) == []
+    broker_client.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("rest", [False, None, "true", 1])
+def test_events_require_explicit_https(broker_client: Mock, rest: object) -> None:
+    """Never implicitly change an unrecognized or native account route."""
+    device = DeviceSummary.from_json(
+        {
+            "DeviceId": 42,
+            "DeviceTypeId": 7,
+            "IsRest": rest,
+            "Enabled": True,
+            "SerialNo": "98765",
+        }
+    )
+    assert panel_mqtt.armme_mqtt_serial(device, alongside_https=True) is None
+    assert panel_mqtt.armme_mqtt_serial(_HTTPS_DEVICE) is None
+    assert panel_mqtt.armme_mqtt_serial(_HTTPS_DEVICE, alongside_https=True) == "98765"
+    stream = panel_mqtt.watch_armme_events(
+        device,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_subscribed=Mock(),
+    )
+    with pytest.raises(ValueError, match="HTTPS"):
+        next(stream)
+    broker_client.connect.assert_not_called()
+
+
+def test_event_callback_error(broker_client: Mock) -> None:
+    """Do not leak exceptions from readiness callbacks or continue after an error."""
+    _drive(broker_client, _start(broker_client))
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=Mock(side_effect=ValueError(_PASSWORD)),
+    )
+    with pytest.raises(
+        ArmMERequestError, match="subscription callback failed"
+    ) as error:
+        next(stream)
+    assert _PASSWORD not in "".join(traceback.format_exception(error.value))
+    broker_client.disconnect.assert_called_once()
+
+
+_ACK = b'{"CON":{"STA":true,"ERR":0}}'
+
+
+def test_event_progress_before_and_after_first_state(broker_client: Mock) -> None:
+    """Observe CON without manufacturing state, then keep counting after startup."""
+    seen: list[panel_mqtt.ArmMEMqttStartup] = []
+    ready: list[panel_mqtt.ArmMEMqttStartup] = []
+    _drive(
+        broker_client,
+        [
+            _step(lambda: _connected(broker_client)),
+            _frame(broker_client, _ACK),
+            _step(lambda: _subscribed(broker_client, count=3, qos=0)),
+            _frame(broker_client, _ACK, retained=True),
+            _frame(broker_client, b'{"CON":{"ERR":0}}'),
+            _frame(broker_client, b'{"CON":{"STA":true},"PST":[{}]}'),
+            _frame(broker_client, _ACK),
+            _frame(broker_client, _PST),
+            _frame(broker_client, _PST),
+            _frame(
+                broker_client, b'{"CON":{"STA":true,"ERR":2},"PST":[{"IND":2,"STA":0}]}'
+            ),
+            _frame(broker_client, b"secret", "Unknown"),
+            _frame(broker_client, _ACK),
+            mqtt.MQTT_ERR_CONN_LOST,
+        ],
+    )
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready.append,
+        options=panel_mqtt.ArmMEMqttEventOptions(on_progress=seen.append),
+    )
+    first, second, lost = list(stream)
+    assert seen[0].connack_accepted and not seen[0].suback_accepted
+    assert ready[0].suback_accepted and ready[0].panel_request_queued
+    assert not ready[0].settings_request_queued
+    assert ready[0].messages_before_request == ready[0].messages_received == 1
+    assert first.startup and first.startup.messages_received == 6
+    assert first.startup.panel_acknowledgements == 1
+    assert first.startup.messages_retained == 1
+    assert first.startup.messages_ignored == 4
+    assert first.snapshot and first.snapshot.partitions[2].alarmed
+    assert second.snapshot and not second.snapshot.partitions[2].alarmed
+    assert second.startup is lost.startup is None
+    assert lost.snapshot is None
+    final = seen[-1]
+    assert final.messages_received == 10
+    assert final.messages_decoded == 2
+    assert final.panel_acknowledgements == 3
+    assert final.messages_ack_only == 2
+    assert final.messages_ignored == 6
+    for private in (_EMAIL, _PASSWORD, _PIN, "98765", "secret", "Dev/ArmMe"):
+        assert private not in repr(seen)
+
+
+@pytest.mark.parametrize("wildcard", ["+", "#", None])
+@pytest.mark.parametrize("pin", [None, _PIN])
+def test_event_options(broker_client: Mock, wildcard: Any, pin: str | None) -> None:
+    """A different SUBSCRIBE does not grant access to any additional messages."""
+    seen: list[panel_mqtt.ArmMEMqttStartup] = []
+    reports: list[panel_mqtt.ArmMEMqttDiagnostic] = []
+    topics = ["Status", "Info"] + (["Panel"] if pin else []) + ["Settings"]
+    filters = [wildcard] if wildcard else topics
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=len(filters)),
+            _frame(broker_client, _ACK),
+            _frame(broker_client, b'{"CMD":"private"}', "Request"),
+            _frame(broker_client, _PST, "Other/Panel"),
+            _frame(broker_client, b'{"ATT":9}', "Settings"),
+            _frame(broker_client, _PST),
+            _frame(broker_client, b'{"GSS":31}', "Status"),
+            mqtt.MQTT_ERR_CONN_LOST,
+        ],
+    )
+    updates = list(
+        panel_mqtt.watch_armme_events(
+            _HTTPS_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=pin,
+            on_subscribed=Mock(),
+            on_diagnostic=reports.append,
+            diagnostic_topics=("Settings",),
+            options=panel_mqtt.ArmMEMqttEventOptions(
+                wildcard=wildcard, request_settings=True, on_progress=seen.append
+            ),
+        )
+    )
+    broker_client.subscribe.assert_called_once_with(
+        [(f"{_OUT}/{t}", 0) for t in filters]
+    )
+    assert broker_client.publish.call_args_list[-2:] == [
+        call(f"{_IN}/{name}", b'{"REQ":true}', qos=2, retain=False)
+        for name in ("Info", "Settings")
+    ]
+    assert broker_client.publish.call_count == (4 if pin else 2)
+    assert len(updates) == (3 if pin else 2)
+    assert updates[-2].snapshot and bool(updates[-2].snapshot.partitions) is bool(pin)
+    assert len(reports) == 1 and reports[0].settings
+    assert reports[0].settings.auto_test_timer == 9
+    final = seen[-1]
+    assert final.settings_request_queued and final.panel_request_queued is bool(pin)
+    assert final.messages_diagnostic == 1 and final.messages_received == 6
+    assert final.panel_acknowledgements == int(bool(pin))
+    assert final.messages_ignored == (2 if pin else 4)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"wildcard": "other/#"},
+        {"wildcard": True},
+        {"wildcard": ""},
+        {"on_progress": "yes"},
+        {"request_settings": 1},
+        {"request_settings": "false"},
+    ],
+)
+def test_event_options_reject_invalid_values(
+    broker_client: Mock, options: dict[str, Any]
+) -> None:
+    """Accept only exact opt-ins from callers without static typing."""
+    with pytest.raises(ValueError, match=r"wildcard|on_progress|request_settings"):
+        panel_mqtt.ArmMEMqttEventOptions(**options)
+    broker_client.connect.assert_not_called()
+
+
+def test_event_settings_read_requires_selected_report(broker_client: Mock) -> None:
+    """A passive Wifi subscription is not permission to request settings."""
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=None,
+        on_subscribed=Mock(),
+        on_diagnostic=Mock(),
+        diagnostic_topics=("Wifi",),
+        options=panel_mqtt.ArmMEMqttEventOptions(request_settings=True),
+    )
+    with pytest.raises(ValueError, match="Settings diagnostic"):
+        next(stream)
+    broker_client.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["refusal", "partial", "callback", "request"])
+def test_event_progress_on_failed_setup(broker_client: Mock, failure: str) -> None:
+    """No fallback, PIN replay or ready signal on a partial or failed startup."""
+    seen: list[panel_mqtt.ArmMEMqttStartup] = []
+    ready = Mock()
+
+    def record(report: panel_mqtt.ArmMEMqttStartup) -> None:
+        seen.append(report)
+        if failure == "callback" and report.suback_accepted:
+            raise ValueError(_PASSWORD)
+
+    if failure == "request":
+        broker_client.publish.side_effect = [Mock(rc=0)] * 3 + [Mock(rc=1)]
+    _drive(
+        broker_client,
+        [
+            _step(lambda: _connected(broker_client)),
+            _step(
+                lambda: _subscribed(
+                    broker_client,
+                    rejected=failure == "refusal",
+                    count=2 if failure == "partial" else 1,
+                    qos=0,
+                )
+            ),
+        ],
+    )
+    stream = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready,
+        on_diagnostic=Mock(),
+        diagnostic_topics=("Settings",),
+        options=panel_mqtt.ArmMEMqttEventOptions(
+            wildcard="#", on_progress=record, request_settings=True
+        ),
+    )
+    with pytest.raises(
+        ArmMERequestError, match=r"accept all|progress callback|send MQTT"
+    ) as exc:
+        next(stream)
+    assert _PASSWORD not in "".join(traceback.format_exception(exc.value))
+    ready.assert_not_called()
+    broker_client.subscribe.assert_called_once_with([(f"{_OUT}/#", 0)])
+    assert broker_client.publish.call_count == (4 if failure == "request" else 0)
+    assert seen[-1].connack_accepted
+    assert seen[-1].info_request_queued is (failure == "request")
+    assert not seen[-1].settings_request_queued
+    assert seen[-1].suback_accepted is (failure in ("callback", "request"))
+    broker_client.disconnect.assert_called_once()

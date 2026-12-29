@@ -4,6 +4,15 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Distinguish observed panel connection replies from broker subscription and
+  state changes. The optional HTTPS event listener can report live counters,
+  use serial-scoped wildcard filters and request communicator settings once.
+  All three are opt-in. Unknown and unselected topics are never decoded.
+
+- Add `watch_armme_events` for a separate, opt-in MQTT listener on an HTTPS
+  device. It can receive late events without a first-state deadline after
+  subscription. Normal MQTT state monitoring still requires initial state.
+
 ## [0.3.11](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.11) — 2026-12-28
 
 - Let async verified controls refresh target metadata and apply a caller's
