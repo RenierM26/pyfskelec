@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import re
 import socket
 import ssl
+import struct
 from threading import Event
 import traceback
 from typing import Any
@@ -25,7 +26,9 @@ from pyfskelec import (
     ComStatus,
     DeviceSummary,
     MqttConnectionRefusedError,
+    MqttFailureReason,
     MqttRefusalReason,
+    MqttRequestError,
     PanelSnapshot,
     ZoneStatus,
     mqtt as panel_mqtt,
@@ -2069,3 +2072,424 @@ def test_armme_event_listener_has_no_initial_state_deadline(
         assert next(stream).initial_deadline is None
     finally:
         stream.close()
+
+
+@pytest.mark.parametrize("reason", list(MqttFailureReason))
+def test_mqtt_failure_codes(reason: MqttFailureReason) -> None:
+    """Keep fixed, non-sensitive categories available at both public imports."""
+    assert panel_mqtt.MqttFailureReason is MqttFailureReason
+    assert panel_mqtt.MqttRequestError is MqttRequestError
+    error = MqttRequestError(reason)
+    assert isinstance(error, ArmMERequestError)
+    assert error.failure_reason is reason
+    assert str(error) and _PASSWORD not in repr(error)
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("configure", MqttFailureReason.CLIENT_SETUP),
+        ("connect", MqttFailureReason.CONNECTION_FAILED),
+        ("broker", MqttFailureReason.CONNECTION_REFUSED),
+        ("subscribe", MqttFailureReason.SUBSCRIPTION_FAILED),
+        ("denied", MqttFailureReason.SUBSCRIPTION_REFUSED),
+        ("request", MqttFailureReason.REQUEST_FAILED),
+        ("lost", MqttFailureReason.EARLY_DISCONNECT),
+        ("packet", MqttFailureReason.INVALID_PACKET),
+        ("response", MqttFailureReason.INVALID_RESPONSE),
+        ("refused", MqttFailureReason.PANEL_REFUSED_OR_CLOSED),
+        ("callback", MqttFailureReason.PROGRESS_CALLBACK),
+    ],
+)
+def test_mqtt_typed_failures(
+    broker_client: Mock, failure: str, reason: MqttFailureReason
+) -> None:
+    """Separate setup, transport, callback, CONNACK and panel failures."""
+    steps = _start(broker_client)
+    if failure == "broker":
+        steps = [_step(lambda: _connected(broker_client, rejected=True))]
+    if failure == "denied":
+        steps[-1] = _step(lambda: _subscribed(broker_client, count=3, rejected=True))
+    steps.extend(
+        [
+            _frame(
+                broker_client,
+                b'{"CON":null}' if failure == "response" else b'{"CON":{"STA":false}}',
+            )
+            if failure in ("response", "refused")
+            else mqtt.MQTT_ERR_CONN_LOST
+        ]
+    )
+    _drive(broker_client, steps)
+    failing: dict[str, Mock] = {
+        "configure": broker_client.tls_set_context,
+        "connect": broker_client.connect,
+        "subscribe": broker_client.subscribe,
+        "request": broker_client.publish,
+        "packet": broker_client.loop,
+        "callback": Mock(),
+    }
+    if failure in failing:
+        failing[failure].side_effect = struct.error(_PASSWORD)
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        reconnect_delay=1,
+        on_progress=failing["callback"],
+    )
+    with pytest.raises(MqttRequestError) as caught:
+        next(watcher)
+    assert caught.value.failure_reason is reason
+    assert isinstance(caught.value, MqttConnectionRefusedError) == (failure == "broker")
+    assert _PASSWORD not in "".join(traceback.format_exception(caught.value))
+    assert broker_client.connect.call_count <= 1
+
+
+@pytest.mark.parametrize("events", [True, False])
+@pytest.mark.parametrize(
+    "reply", [_PST, _ZST, _ACK, b'{"CON":{"STA":true},"PST":[{"IND":2,"STA":257}]}']
+)
+def test_live_panel_request_progress(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, events: bool, reply: bytes
+) -> None:
+    """Report each renewal immediately, then count even duplicate state as a reply."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    reports: list[panel_mqtt.ArmMEMqttStartup] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, _PST),
+            _step(lambda: setattr(clock, "return_value", 170.0)),
+            _frame(broker_client, _PST, retained=True),
+            _frame(broker_client, b'{"CON":{"STA":true},"ZST":[{}]}'),
+            _frame(broker_client, b'{"FWV":"test"}', "Info"),
+            _frame(broker_client, reply),
+            _step(lambda: setattr(clock, "return_value", 340.0)),
+            _step(lambda: setattr(clock, "return_value", 356.0)),
+        ],
+    )
+    if events:
+        watcher = panel_mqtt.watch_armme_events(
+            _HTTPS_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=_PIN,
+            on_subscribed=Mock(),
+            options=panel_mqtt.ArmMEMqttEventOptions(on_progress=reports.append),
+        )
+    else:
+        watcher = watch_armme_panel(
+            _ARM_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=_PIN,
+            on_progress=reports.append,
+        )
+    first = next(watcher)
+    assert first.startup and first.startup.panel_request_answered
+    assert not first.startup.panel_request_pending
+    assert first.startup.panel_replies == 1
+    with pytest.raises(MqttRequestError, match="renewing") as caught:
+        list(watcher)
+    assert caught.value.failure_reason is MqttFailureReason.RENEWAL_TIMEOUT
+    assert (
+        not reports[0].panel_request_pending and not reports[0].panel_request_answered
+    )
+    assert reports[2].panel_request_pending and reports[2].panel_replies == 0
+    assert reports[4].messages_received == 1
+    assert all(r.panel_request_pending and r.panel_replies == 1 for r in reports[4:8])
+    assert reports[8].panel_replies == 2 and reports[8].panel_request_answered
+    assert reports[-1].panel_request_pending and not reports[-1].panel_request_answered
+    assert reports[-1].panel_replies == 2
+    assert first.startup.panel_replies == 1
+    assert broker_client.publish.call_count == 5
+
+
+@pytest.mark.parametrize("pin", [None, _PIN])
+def test_native_progress_timeout(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, pin: str | None
+) -> None:
+    """Keep a silent request pending and do not invent one in PIN-free mode."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    reports: list[panel_mqtt.ArmMEMqttStartup] = []
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client, count=3 if pin else 2),
+            _step(lambda: setattr(clock, "return_value", 16.0)),
+        ],
+    )
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=pin,
+        on_progress=reports.append,
+    )
+    with pytest.raises(panel_mqtt.ArmMEMqttInitialTimeout) as caught:
+        next(watcher)
+    assert caught.value.failure_reason is MqttFailureReason.INITIAL_TIMEOUT
+    assert caught.value.startup == reports[-1]
+    assert reports[-1].panel_request_pending is bool(pin)
+    assert not reports[-1].panel_request_answered and reports[-1].panel_replies == 0
+
+
+def _assigned(device: DeviceSummary, *numbers: int) -> DeviceSummary:
+    grants = DeviceSummary.from_json(
+        {"PartitionAccess": [{"Partition": n} for n in numbers]}
+    )
+    return replace(device, partition_access=grants.partition_access)
+
+
+@pytest.mark.parametrize("alongside", [True, False])
+def test_resolve_armme_device(alongside: bool) -> None:
+    """Match both original identifiers and route against one complete inventory."""
+    device = _HTTPS_DEVICE if alongside else _ARM_DEVICE
+    other = replace(device, device_id=99, serial_no="000111")
+    resolve = panel_mqtt.resolve_armme_mqtt_device
+    assert (
+        resolve(
+            iter([other, device]), _DEVICE, device.serial_no, alongside_https=alongside
+        )
+        is device
+    )
+    assert resolve([device], _DEVICE, "98765", alongside_https=alongside) is None
+    assert (
+        resolve([device], _DEVICE, device.serial_no, alongside_https=not alongside)
+        is None
+    )
+    assert resolve([device], 0, device.serial_no, alongside_https=alongside) is None
+    assert resolve([device], _DEVICE, "", alongside_https=alongside) is None
+    assert (
+        resolve([other], _DEVICE, device.serial_no, alongside_https=alongside) is None
+    )
+    for conflict in (
+        device,
+        replace(other, device_id=_DEVICE),
+        replace(other, serial_no="98765", is_rest=not alongside),
+        replace(other, serial_no="098765", enabled=False),
+    ):
+        for rows in ([device, conflict], [conflict, device]):
+            assert (
+                resolve(rows, _DEVICE, device.serial_no, alongside_https=alongside)
+                is None
+            )
+
+
+@pytest.mark.parametrize("selection", [(2,), "assigned"])
+def test_scoped_mqtt_waits_for_granted_data(
+    broker_client: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: panel_mqtt.ArmMEMqttScope,
+) -> None:
+    """Keep one deadline across hidden replies, and compare only projected state."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+
+    def connect(*_args: object, **_kwargs: object) -> MQTTErrorCode:
+        clock.return_value = 7.0
+        return mqtt.MQTT_ERR_SUCCESS
+
+    broker_client.connect.side_effect = connect
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, b'{"PST":[{"IND":1,"STA":1}]}'),
+            _frame(broker_client, _ZST),
+            _frame(broker_client, b'{"FWV":"test"}', "Info"),
+            _step(lambda: setattr(clock, "return_value", 16.0)),
+            _frame(broker_client, _PST),
+            _frame(broker_client, b'{"PST":[{"IND":1,"STA":0}]}'),
+            _frame(broker_client, _ZST),
+            _frame(broker_client, b'{"GSS":4}', "Status"),
+            mqtt.MQTT_ERR_CONN_LOST,
+        ],
+    )
+    reports: list[panel_mqtt.ArmMEMqttStartup] = []
+    watcher = watch_armme_panel(
+        _assigned(_ARM_DEVICE, 2),
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        partitions=selection,
+        on_progress=reports.append,
+    )
+    first = next(watcher)
+    assert first.initial_deadline == 7.0 + 15.0
+    assert first.startup and first.startup.messages_decoded == 1
+    assert first.startup.panel_replies == 3 and first.startup.panel_request_answered
+    assert reports[3].panel_request_answered and reports[3].messages_decoded == 0
+    assert first.snapshot and set(first.snapshot.partitions) == {2}
+    assert (
+        not first.snapshot.zones
+        and first.snapshot.communicator.firmware_version == "test"
+    )
+    first.snapshot.partitions.clear()
+    second = next(watcher)
+    assert second.snapshot and second.snapshot.communicator.gsm_signal_strength == 4
+    assert set(second.snapshot.partitions) == {2} and not second.snapshot.zones
+    assert not next(watcher).available
+    watcher.close()
+    assert broker_client.publish.call_count == 3
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_scoped_mqtt_deadline(
+    broker_client: Mock, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    """Neither denied rows nor a poll finishing at the deadline can revive startup."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+
+    def cross_deadline() -> None:
+        clock.return_value = 15.0
+        if late:
+            _message(broker_client, _PST, topic=f"{_OUT}/Panel")
+
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, _ZST),
+            _step(lambda: setattr(clock, "return_value", 14.0)),
+            _frame(broker_client, b'{"PST":[{"IND":1,"STA":1}]}'),
+            _step(cross_deadline),
+        ],
+    )
+    watcher = watch_armme_panel(
+        _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        partitions=(2,),
+        reconnect_delay=0.001,
+    )
+    with pytest.raises(panel_mqtt.ArmMEMqttInitialTimeout) as caught:
+        next(watcher)
+    assert caught.value.startup.panel_request_answered
+    assert caught.value.startup.panel_replies == 2 + int(late)
+    assert broker_client.publish.call_count == 3
+    broker_client.connect.assert_called_once()
+    broker_client.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("access", [(), (-1,), (1, 2)])
+@pytest.mark.parametrize("select", [None, "assigned", (2,)])
+def test_scoped_mqtt_zone_visibility(
+    broker_client: Mock,
+    access: tuple[int, ...],
+    select: panel_mqtt.ArmMEMqttScope | None,
+) -> None:
+    """Keep legacy feeds unchanged; only unrestricted assigned mode keeps zones."""
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(
+                broker_client,
+                b'{"PST":[{"IND":1,"STA":1},{"IND":2,"STA":0}],"ZST":[{"IND":5,"STA":1}]}',
+            ),
+        ],
+    )
+    watcher = watch_armme_panel(
+        _assigned(_ARM_DEVICE, *access),
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        partitions=select,
+    )
+    try:
+        state = next(watcher).snapshot
+        assert state is not None
+        assert set(state.partitions) == ({2} if select == (2,) else {1, 2})
+        keep_zones = select is None or (
+            select == "assigned" and (not access or -1 in access)
+        )
+        assert bool(state.zones) is keep_zones
+    finally:
+        watcher.close()
+
+
+@pytest.mark.parametrize(
+    "selection", [(), (1,), (True,), (2, 2), (2.0,), (0,), (65536,), [2], "all", False]
+)
+def test_invalid_mqtt_scope_before_connection(
+    broker_client: Mock, selection: Any
+) -> None:
+    """Reject malformed and out-of-grant selections without contacting the broker."""
+    watcher = watch_armme_panel(
+        _assigned(_ARM_DEVICE, 2),
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        partitions=selection,
+    )
+    with pytest.raises(ValueError, match="partitions"):
+        next(watcher)
+    broker_client.connect.assert_not_called()
+    broker_client.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("pin", [_PIN, None])
+def test_mqtt_scope_requires_a_panel_grant(
+    broker_client: Mock, pin: str | None
+) -> None:
+    """Neither an empty effective grant nor PIN-free mode permits a panel scope."""
+    watcher = watch_armme_panel(
+        _assigned(_ARM_DEVICE, 0) if pin else _ARM_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=pin,
+        partitions="assigned",
+    )
+    with pytest.raises(ValueError, match="partition"):
+        next(watcher)
+    broker_client.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("selection", ["assigned", (2,)])
+def test_event_scope_does_not_await_visible_state(
+    broker_client: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: panel_mqtt.ArmMEMqttScope,
+) -> None:
+    """Start at SUBACK, even if filtering hides all panel replies for minutes."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(panel_mqtt, "monotonic", clock)
+    reports: list[panel_mqtt.ArmMEMqttStartup] = []
+    ready = Mock()
+    _drive(
+        broker_client,
+        [
+            *_start(broker_client),
+            _frame(broker_client, _ZST),
+            _step(lambda: setattr(clock, "return_value", 100.0)),
+            _frame(broker_client, b'{"FWV":"radio"}', "Info"),
+            _frame(broker_client, _PST),
+            mqtt.MQTT_ERR_CONN_LOST,
+        ],
+    )
+    first, second, lost = panel_mqtt.watch_armme_events(
+        _HTTPS_DEVICE,
+        email=_EMAIL,
+        password=_PASSWORD,
+        panel_code=_PIN,
+        on_subscribed=ready,
+        options=panel_mqtt.ArmMEMqttEventOptions(
+            partitions=selection,
+            on_progress=reports.append,
+        ),
+    )
+    ready.assert_called_once()
+    assert reports[3].panel_request_answered and reports[3].messages_decoded == 0
+    assert first.snapshot and not first.snapshot.zones and not first.snapshot.partitions
+    assert first.snapshot.communicator.firmware_version == "radio"
+    assert second.snapshot and set(second.snapshot.partitions) == {2}
+    assert not second.snapshot.zones and not lost.available
+    assert first.initial_deadline is None

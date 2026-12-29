@@ -7,8 +7,8 @@ from dataclasses import dataclass, field, fields, replace
 import json
 from typing import Any, Literal
 
-from .exceptions import ArmMERequestError
-from .models import PartitionStatus, ZoneStatus
+from .exceptions import MqttFailureReason, MqttRequestError
+from .models import DeviceSummary, PartitionStatus, ZoneStatus
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -98,6 +98,65 @@ class ArmMEMqttSnapshot:
     communicator: MqttCommunicatorStatus = field(default_factory=MqttCommunicatorStatus)
 
 
+type ArmMEMqttScope = Literal["assigned"] | tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PanelScope:
+    """Frozen account and selection boundary for one ArmME watcher."""
+
+    partitions: frozenset[int] | None
+    include_zones: bool
+
+    @classmethod
+    def resolve(
+        cls,
+        device: DeviceSummary,
+        requested: object,
+        *,
+        alongside_https: bool,
+    ) -> PanelScope | None:
+        """Bind a caller's selection to verified grants before connecting."""
+        if requested is None:
+            return None
+        if type(requested) is str and requested == "assigned":
+            access = device.partition_access
+            if not access or any(
+                type(row.partition) is int and row.partition == -1 for row in access
+            ):
+                return cls(None, not alongside_https)
+            numbers = frozenset(
+                row.partition
+                for row in access
+                if type(row.partition) is int and 1 <= row.partition <= 65535
+            )
+            if not numbers:
+                raise ValueError("No assigned MQTT partitions")
+            return cls(numbers, False)
+        if (
+            type(requested) is not tuple
+            or not requested
+            or any(
+                type(n) is not int
+                or not 1 <= n <= 65535
+                or not device.has_partition_access(n)
+                for n in requested
+            )
+            or len(set(requested)) != len(requested)
+        ):
+            raise ValueError("Expected 'assigned' or distinct assigned MQTT partitions")
+        return cls(frozenset(requested), False)
+
+    def apply(self, snapshot: ArmMEMqttSnapshot) -> ArmMEMqttSnapshot:
+        """Never infer panel zone membership from unscoped MQTT indices."""
+        if self.include_zones:
+            return snapshot
+        rows = snapshot.partitions
+        if self.partitions is not None:
+            rows = {n: row for n, row in rows.items() if n in self.partitions}
+        return replace(snapshot, partitions=rows, zones={})
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArmMEMqttStartup:
     """Immutable connection milestones and counters at one point in time."""
@@ -114,6 +173,13 @@ class ArmMEMqttStartup:
     settings_request_queued: bool = False
     panel_acknowledgements: int = 0
     messages_ack_only: int = 0
+    panel_replies: int = 0
+    panel_request_answered: bool = False
+
+    @property
+    def panel_request_pending(self) -> bool:
+        """Return whether the most recent queued open still lacks a panel reply."""
+        return self.panel_request_queued and not self.panel_request_answered
 
     @property
     def messages_ignored(self) -> int:
@@ -209,7 +275,7 @@ def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapsh
     if "CON" in data:
         connection = data["CON"]
         if not isinstance(connection, dict):
-            raise ArmMERequestError("Invalid MQTT panel connection response")
+            raise MqttRequestError(MqttFailureReason.INVALID_RESPONSE)
         status, error = connection.get("STA"), connection.get("ERR")
         # The app accepts ERR 2 only on an already connected panel.
         if (
@@ -217,7 +283,7 @@ def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapsh
             or (error is not None and type(error) is not int)
             or (error not in (None, 0, -1) and not (status is True and error == 2))
         ):
-            raise ArmMERequestError("MQTT panel connection refused or closed")
+            raise MqttRequestError(MqttFailureReason.PANEL_REFUSED_OR_CLOSED)
 
     # Construct both changes before replacing either map. A malformed frame
     # must never leave a partly applied partition/zone update behind.
@@ -369,7 +435,9 @@ class ArmMEFeed:
         wait_for_panel: bool = True,
         include_sim_suffix: bool = False,
         diagnostic_topics: tuple[ArmMEMqttTopic, ...] = (),
+        scope: PanelScope | None = None,
     ) -> None:
+        self._scope = scope
         self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
         self.panel_replies = 0
@@ -415,6 +483,10 @@ class ArmMEFeed:
                     self.panel_acknowledgements += 1
                 if data.get("PST") or data.get("ZST") or acknowledged:
                     self.panel_replies += 1
+                # Count even a duplicate or out-of-scope reply for the session,
+                # but only cache and compare what the watcher may deliver.
+                if self._scope is not None:
+                    new = self._scope.apply(new)
             elif topic.endswith("/Status"):
                 new = replace(old, communicator=_status(old.communicator, data))
             else:
