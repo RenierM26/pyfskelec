@@ -12,6 +12,9 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 - Resolve ArmME MQTT devices against a complete account inventory and
   optionally restrict snapshots to assigned or selected partitions.
   Filter before deduplication and native first-state readiness.
+- Stop automatic MQTT reconnects when a panel renewal is unanswered, so
+  losing the broker connection cannot replay the PIN. Enforce startup
+  and renewal deadlines even when the broker read finishes late.
 
 ## [0.4.0](https://github.com/RenierM26/pyfskelec/releases/tag/0.4.0) — 2026-12-29
 
