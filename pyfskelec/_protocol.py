@@ -175,11 +175,19 @@ def _parse_capability(data: object) -> DeviceCapability:
     return _parse_panel_object(data, DeviceCapability.from_json, _CAPABILITY)
 
 
-def _parse_token_data(status: int, data: object) -> TokenBundle:
+def _parse_token_data(status: int, data: object, *, refresh: bool) -> TokenBundle:
     """Validate an OAuth response without exposing the response body."""
     if status != 200:
         if isinstance(data, dict) and data.get("error") == "invalid_grant":
             raise ArmMEAuthError(f"POST /Token -> {status} (invalid_grant)")
+        # The login service can refuse a password with just a 401. For
+        # renewal, do not discard the saved credential on an ambiguous 401.
+        if (
+            status == 401
+            and not refresh
+            and (not isinstance(data, dict) or not data.get("error"))
+        ):
+            raise ArmMEAuthError("ArmME authentication rejected")
         # Do not include OAuth response bodies or untrusted error descriptions.
         raise ArmMERequestError(f"POST /Token -> {status}")
 

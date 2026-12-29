@@ -94,7 +94,7 @@ async def send(
         ) as response:
             received = True
             status = response.status
-            if status != 200 and not (form is not None and status == 400):
+            if status != 200 and not (form is not None and status in (400, 401)):
                 return status, None
             body = await response.read()
     except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as err:
@@ -119,7 +119,8 @@ async def send(
         try:
             return status, json.loads(body)
         except (ValueError, RecursionError):
-            pass
+            if status == 401:
+                return status, None
         raise ArmMERequestError("Invalid ArmME JSON response")
     # Keep URLs, PINs and response bodies out of the exception chain.
     raise failure("ArmME HTTPS request failed")

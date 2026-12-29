@@ -57,6 +57,10 @@ with requests.Session() as session:
         print(device.name, device.serial_no)
 ```
 
+Both HTTPS clients can [resume an account without resending the password](https://github.com/RenierM26/pyfskelec/blob/main/docs/api-reference.md#resuming-an-https-account).
+Your application owns secure storage. Use `client.auth_diagnostics` for
+expiry times and renewal counts, never the credentials themselves.
+
 ### Command-line helper
 
 ```bash

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .models import PartitionStatus
@@ -14,6 +14,21 @@ class ArmMEError(Exception):
 
 class ArmMEAuthError(ArmMEError):
     """Raised when credentials are rejected or authentication is required."""
+
+
+class ArmMERefreshError(ArmMEAuthError):
+    """Renewal needs a new login; this does not mean the password was refused."""
+
+    def __init__(self, reason: Literal["missing", "expired", "rejected"]) -> None:
+        """Distinguish a local guard from a server refusal without response data."""
+        self.reason = reason
+        super().__init__(
+            {
+                "missing": "No refresh token available",
+                "expired": "Refresh token expired or too close to expiry",
+                "rejected": "Refresh token rejected (invalid_grant)",
+            }[reason]
+        )
 
 
 class ArmMERequestError(ArmMEError):

@@ -4,6 +4,12 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Track access and refresh expiry on both HTTPS clients. Resume an account
+  with a caller-stored refresh credential, pick up rotations, and inspect
+  secret-free grant diagnostics. Distinguish failed renewal from password
+  rejection, fail before Open when renewal is unavailable, and limit 401
+  retries to safe reads.
+
 - Distinguish observed panel connection replies from broker subscription and
   state changes. The optional HTTPS event listener can report live counters,
   use serial-scoped wildcard filters and request communicator settings once.

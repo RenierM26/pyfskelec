@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._auth import AuthDiagnostics, RefreshCredential
 from ._controls import (
     ControlTarget,
     PartitionMode,
@@ -15,6 +16,7 @@ from .client import ArmMEClient, new_session_id
 from .exceptions import (
     ArmMEAuthError,
     ArmMEError,
+    ArmMERefreshError,
     ArmMERequestError,
     CommandRejectedError,
     CommandUnconfirmedError,
@@ -67,7 +69,9 @@ __all__ = [
     "ArmMEAuthError",
     "ArmMEClient",
     "ArmMEError",
+    "ArmMERefreshError",
     "ArmMERequestError",
+    "AuthDiagnostics",
     "ComSettingStatus",
     "ComStatus",
     "CommandRejectedError",
@@ -95,6 +99,7 @@ __all__ = [
     "PartitionStateRejectedError",
     "PartitionStatus",
     "PingResult",
+    "RefreshCredential",
     "StayProfile",
     "TokenBundle",
     "WifiDiagnostics",

@@ -27,6 +27,7 @@ import uuid
 import requests
 
 from . import _assignments, _sync_transport, _wifi
+from ._auth import AccountAuth, RefreshCredential
 from ._controls import (
     READ_DELAYS,
     PartitionCommand,
@@ -189,7 +190,7 @@ class _SnapshotReadError(ArmMERequestError):
     """A snapshot read failed, but its session was confirmed closed."""
 
 
-class ArmMEClient:
+class ArmMEClient(AccountAuth):
     """Client for https://api.srnservices.net using OWIN /Token.
 
     Mirrors the app's headers:
@@ -218,8 +219,7 @@ class ArmMEClient:
             self.s.headers["User-Agent"] = user_agent
         self.s.headers.setdefault("Accept", "application/json")
 
-        self._token: TokenBundle | None = None
-        self._exp_ts: float = 0.0
+        super().__init__()
         self._control_lock = RLock()
         self._sessions = PanelSessions()
 
@@ -243,68 +243,81 @@ class ArmMEClient:
         if scope:
             form["scope"] = scope
 
-        token_bundle = self._request_token(form)
-        self._install_token(token_bundle)
-        return token_bundle
+        with self._control_lock:
+            return self._authenticate(form)
+
+    def login_refresh(self, credential: RefreshCredential) -> TokenBundle:
+        """Sign in on a new client using a caller-stored refresh credential."""
+        with self._control_lock:
+            return self._refresh(self._restore(credential))
 
     def refresh(self) -> TokenBundle:
-        """POST /Token with grant_type=refresh_token."""
-        if not self._token or not self._token.refresh_token:
-            raise ArmMEAuthError("No refresh_token available")
+        """Renew the current bearer without replaying a password."""
+        with self._control_lock:
+            return self._refresh()
 
-        refresh_token = self._token.refresh_token
-        form = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }
-        token_bundle = self._request_token(form)
-        if not token_bundle.refresh_token:
-            token_bundle.refresh_token = refresh_token
-        self._install_token(token_bundle)
-        return token_bundle
+    def _refresh(self, saved: RefreshCredential | None = None) -> TokenBundle:
+        with self._refresh_grant(time.monotonic(), saved) as previous:
+            return self._authenticate(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": previous.refresh_token,
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                },
+                previous,
+            )
+
+    def _authenticate(
+        self, form: dict[str, str], previous: RefreshCredential | None = None
+    ) -> TokenBundle:
+        bundle = self._request_token(form)
+        self._install_token(bundle, time.monotonic(), previous)
+        self.s.headers["Authorization"] = f"Bearer {bundle.access_token}"
+        return bundle
 
     def _request_token(self, form: dict[str, str]) -> TokenBundle:
         try:
             response = self.s.post(
-                f"{self.base}/Token", data=form, timeout=self.timeout
+                f"{self.base}/Token",
+                data=form,
+                headers={"Authorization": None},
+                allow_redirects=False,
+                timeout=self.timeout,
             )
         except requests.RequestException:
             pass
         else:
-            return self._parse_token_response(response)
+            return self._parse_token_response(
+                response, refresh=form["grant_type"] == "refresh_token"
+            )
         raise ArmMERequestError("POST /Token -> transport error")
 
     @staticmethod
-    def _parse_token_response(response: requests.Response) -> TokenBundle:
+    def _parse_token_response(
+        response: requests.Response, *, refresh: bool
+    ) -> TokenBundle:
         status = response.status_code
         if status not in (200, 400, 401):
             raise ArmMERequestError(f"POST /Token -> {status}")
 
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             data = None
 
-        return _parse_token_data(status, data)
+        return _parse_token_data(status, data, refresh=refresh)
 
-    def _install_token(self, bundle: TokenBundle) -> None:
-        try:
-            expiry = time.time() + bundle.expires_in - 30
-        except OverflowError:
-            raise ArmMERequestError(
-                "POST /Token returned an invalid token lifetime"
-            ) from None
-        self.s.headers["Authorization"] = f"Bearer {bundle.access_token}"
-        self._token = bundle
-        self._exp_ts = expiry
+    def _renew_for_request(self) -> None:
+        self._refresh()
+        # A valid grant can rotate the secret but leave too little time
+        # for the request. Keep the rotation and avoid a renewal loop.
+        if self._needs_refresh(time.monotonic()):
+            raise ArmMERequestError("Renewed access token expires too soon")
 
     def _ensure_token(self) -> None:
-        if not self._token:
-            raise ArmMEAuthError("Not authenticated")
-        if time.time() >= self._exp_ts and self._token.refresh_token:
-            self.refresh()
+        if self._needs_refresh(time.monotonic()):
+            self._renew_for_request()
 
     # ---------- HTTP helpers ----------
 
@@ -319,27 +332,20 @@ class ArmMEClient:
         retry_on_401: bool = True,
         **kwargs: Any,
     ) -> requests.Response:
-        """Perform an authenticated request with optional 401 retry."""
-        self._ensure_token()
-        private = _panel_endpoint(path) is not None
-        if private:
-            # The path or request body can include the panel code.
-            kwargs["allow_redirects"] = False
-        if method != "GET" and (private or path == _CLOSE_CONNECTION):
-            retry_on_401 = False
-        response = self._send(method, path, **kwargs)
-        if (
-            response.status_code == 401
-            and retry_on_401
-            and self._token
-            and self._token.refresh_token
-        ):
-            logger.debug("401 encountered, attempting token refresh")
-            self.refresh()
+        """Only retry safe reads, serializing check and renewal with panel work."""
+        with self._control_lock:
+            self._ensure_token()
+            if _panel_endpoint(path) is not None:
+                # The path or request body can include the panel code.
+                kwargs["allow_redirects"] = False
             response = self._send(method, path, **kwargs)
+            if response.status_code == 401 and retry_on_401 and method == "GET":
+                logger.debug("401 encountered, attempting token refresh")
+                self._renew_for_request()
+                response = self._send(method, path, **kwargs)
 
-        self._ensure_status(response, method, path)
-        return response
+            self._ensure_status(response, method, path)
+            return response
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         return _sync_transport.send(
