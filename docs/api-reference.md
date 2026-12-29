@@ -620,7 +620,7 @@ or retry a panel code because of it.
 
 ### ArmME MQTT
 
-`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False, on_diagnostic=None, diagnostic_topics=None)`
+`watch_armme_panel(device, *, email, password, panel_code, timeout=15, reconnect_delay=None, stop_event=None, include_sim_suffix=False, partitions=None, on_progress=None, on_diagnostic=None, diagnostic_topics=None)`
 yields `ArmMEMqttUpdate` objects. Use a `DeviceSummary` from authenticated
 discovery. The device must be enabled and `device.is_rest is False`. A missing,
 null or non-boolean `IsRest` becomes `None`, not permission to try MQTT. The
@@ -629,6 +629,27 @@ topic serial for eligible devices and `None` otherwise. The
 watcher rejects ineligible devices before connecting and never changes a
 device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-panel).
 
+- **Account identity.** Use
+  `resolve_armme_mqtt_device(devices, device_id, serial, *, alongside_https=False)`
+  with the complete authenticated inventory and the original serial, including
+  leading zeros. It returns a single eligible device or `None` for a changed
+  identity, duplicate ID, missing device or ambiguous broker address. Even a
+  disabled or differently routed device can share the same numeric serial.
+  This is a local check, not a discovery request or permission to connect.
+- **Optional partition scope.** In panel mode, pass `partitions="assigned"`
+  for the device's account grants or e.g. `partitions=(2, 4)` for a narrower
+  selection. Require distinct granted integers (1–65535). Invalid scopes,
+  including an empty tuple or a scope without a panel code, fail before
+  connecting. The default `None` preserves the raw feed **without** filtering.
+  Freeze grants at watcher creation (first iteration); stop and recreate
+  the watcher on account or permission changes.
+- Scoped native feeds wait for visible panel state within the original
+  post-connect timeout, not a new timeout per filtered message. Hidden
+  changes alone never yield updates. Valid panel replies still count toward
+  session progress even if no state is delivered. Panel zone indices cannot
+  be assigned to partitions, so scoped feeds omit them except in native
+  `"assigned"` mode with panel-wide access (empty grants or a -1 grant).
+  Communicator readings are independent of panel zones.
 - **Connection.** MQTT 3.1.1 over `wss://ingress.srnservices.net:8084/mqtt`
   uses certificate and hostname verification, a fresh client ID, clean
   session, 60-second keepalive, and the account email and password. Topics
@@ -739,8 +760,9 @@ ArmME MQTT panel. Broker access and firmware compatibility remain unverified.
 defaults to the same secure broker, exact topics and read-only requests as above
 for a **separately authorized** connection alongside HTTPS. It accepts only
 an enabled HTTPS device explicitly marked `IsRest=true`. Check
-`armme_mqtt_serial(device, alongside_https=True)` and verify the canonical
-serial is unique in the authenticated account. Keep the original device
+`armme_mqtt_serial(device, alongside_https=True)` or use
+`resolve_armme_mqtt_device(devices, device_id, serial, alongside_https=True)`
+to check eligibility **and** inventory uniqueness. Keep the original device
 and HTTPS state source; do not change the advertised route.
 
 - `on_subscribed(startup)` runs once on the reader thread after every topic
@@ -773,6 +795,10 @@ Pass `options=ArmMEMqttEventOptions(...)` to change the event listener only:
   `messages_ack_only` counts acknowledgements with no new snapshot.
   `messages_ignored` excludes both kinds of acknowledgement and recognized
   diagnostic reports. It includes duplicates, retained and unselected frames.
+- `partitions="assigned"` or an explicit tuple applies the same optional
+  account filter as the native watcher. Scoped events always omit panel
+  zones, which cannot be mapped to HTTPS partitions. They still start on
+  subscription, not first state. An unfiltered listener remains the default.
 - `wildcard="+"` or `wildcard="#"` requests a single one-level or multi-level
   filter under this serial's output path. This can receive more traffic,
   including Panel traffic in communicator mode. Only exact, selected names
