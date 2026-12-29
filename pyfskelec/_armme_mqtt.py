@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, fields, replace
 import json
 from typing import Any, Literal
 
-from .exceptions import ArmMERequestError
+from .exceptions import MqttFailureReason, MqttRequestError
 from .models import PartitionStatus, ZoneStatus
 
 
@@ -114,6 +114,13 @@ class ArmMEMqttStartup:
     settings_request_queued: bool = False
     panel_acknowledgements: int = 0
     messages_ack_only: int = 0
+    panel_replies: int = 0
+    panel_request_answered: bool = False
+
+    @property
+    def panel_request_pending(self) -> bool:
+        """Return whether the most recent queued open still lacks a panel reply."""
+        return self.panel_request_queued and not self.panel_request_answered
 
     @property
     def messages_ignored(self) -> int:
@@ -209,7 +216,7 @@ def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapsh
     if "CON" in data:
         connection = data["CON"]
         if not isinstance(connection, dict):
-            raise ArmMERequestError("Invalid MQTT panel connection response")
+            raise MqttRequestError(MqttFailureReason.INVALID_RESPONSE)
         status, error = connection.get("STA"), connection.get("ERR")
         # The app accepts ERR 2 only on an already connected panel.
         if (
@@ -217,7 +224,7 @@ def _panel(previous: ArmMEMqttSnapshot, data: dict[str, Any]) -> ArmMEMqttSnapsh
             or (error is not None and type(error) is not int)
             or (error not in (None, 0, -1) and not (status is True and error == 2))
         ):
-            raise ArmMERequestError("MQTT panel connection refused or closed")
+            raise MqttRequestError(MqttFailureReason.PANEL_REFUSED_OR_CLOSED)
 
     # Construct both changes before replacing either map. A malformed frame
     # must never leave a partly applied partition/zone update behind.

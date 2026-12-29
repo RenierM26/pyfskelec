@@ -570,10 +570,30 @@ does not depend on Paho MQTT. All three watchers are synchronous: keep consuming
 updates in a worker thread, not on an event loop. Use `contextlib.closing`
 on early exit or set a `threading.Event` passed as `stop_event`.
 
+### MQTT failure categories
+
+Catch `MqttRequestError` (a subclass of `ArmMERequestError`) for watcher
+failures. Use `exc.failure_reason`, a `MqttFailureReason` string enum, rather
+than comparing English messages. Both types are exported by `pyfskelec`
+and `pyfskelec.mqtt`. Existing exception messages are unchanged.
+
+- Setup and broker: `client_setup`, `connection_failed`, `connection_refused`,
+  `subscription_failed`, `subscription_refused`.
+- Requests and startup: `request_failed`, `early_disconnect`, `initial_timeout`.
+  `ArmMEMqttInitialTimeout` still carries the startup summary.
+- Responses: `invalid_packet`, `invalid_response` (panel connection),
+  `invalid_state`, `unexpected_state` (provisioned feed target mismatch),
+  `panel_refused_or_closed`, `renewal_timeout`.
+- Callbacks: `progress_callback`, `subscription_callback`, `diagnostic_callback`.
+
+These are not retry instructions. Invalid arguments still raise `ValueError`;
+ordinary network loss after startup still yields one unavailable update.
+Only an actual `MqttConnectionRefusedError` carries a broker refusal reason.
+
 ### MQTT broker refusals
 
 All three watchers raise `MqttConnectionRefusedError` when the broker
-refuses CONNECT. Catch it before `ArmMERequestError`, its parent. The
+refuses CONNECT. Catch it before `MqttRequestError`, its parent. The
 message stays `MQTT broker rejected the connection` for existing callers.
 Use `exc.reason` (a `MqttRefusalReason` string enum) instead of parsing text.
 Both types are available from `pyfskelec` and `pyfskelec.mqtt`.
@@ -641,6 +661,16 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   (expire immediately if nonpositive). Do not persist this process-local
   value or restart the timer on later messages. Subsequent updates,
   disconnects and `watch_armme_events` have `initial_deadline=None`.
+- **Live progress.** Pass `on_progress=callback` to `watch_armme_panel`, or
+  set it in the event listener's options. Reports run on the reader thread
+  and reset per connection. `panel_replies` counts valid, non-retained Panel
+  frames with a positive CON or nonempty partition/zone rows, once per
+  frame, even for unchanged state. `panel_request_pending` is true after
+  queuing an open or renewal until such a reply; `panel_request_answered`
+  describes only that most recent request. Both are false without a panel
+  request. A queued renewal immediately reports pending again. A shared
+  feed cannot prove that a reply was caused by this client's PIN. Treat
+  failures separately; never use these flags as permission to retry.
 - **Startup diagnostics.** The first update on each connection includes
   `update.startup` (an `ArmMEMqttStartup`); subsequent updates have
   `startup=None`. If the first state times out, catch

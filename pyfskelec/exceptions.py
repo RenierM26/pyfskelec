@@ -36,6 +36,60 @@ class ArmMERequestError(ArmMEError):
     """Raised when an API request fails or returns an invalid response."""
 
 
+class MqttFailureReason(StrEnum):
+    """Stable, redacted MQTT failure categories, independent of message text."""
+
+    CLIENT_SETUP = "client_setup"
+    CONNECTION_FAILED = "connection_failed"
+    CONNECTION_REFUSED = "connection_refused"
+    SUBSCRIPTION_FAILED = "subscription_failed"
+    SUBSCRIPTION_REFUSED = "subscription_refused"
+    REQUEST_FAILED = "request_failed"
+    INITIAL_TIMEOUT = "initial_timeout"
+    EARLY_DISCONNECT = "early_disconnect"
+    INVALID_PACKET = "invalid_packet"
+    INVALID_RESPONSE = "invalid_response"
+    INVALID_STATE = "invalid_state"
+    UNEXPECTED_STATE = "unexpected_state"
+    PANEL_REFUSED_OR_CLOSED = "panel_refused_or_closed"
+    RENEWAL_TIMEOUT = "renewal_timeout"
+    PROGRESS_CALLBACK = "progress_callback"
+    DIAGNOSTIC_CALLBACK = "diagnostic_callback"
+    SUBSCRIPTION_CALLBACK = "subscription_callback"
+
+
+_MQTT_MESSAGES = {
+    MqttFailureReason.CLIENT_SETUP: "Could not configure the MQTT client",
+    MqttFailureReason.CONNECTION_FAILED: "MQTT broker connection failed",
+    MqttFailureReason.CONNECTION_REFUSED: "MQTT broker rejected the connection",
+    MqttFailureReason.SUBSCRIPTION_FAILED: "MQTT subscription could not be requested",
+    MqttFailureReason.SUBSCRIPTION_REFUSED: "MQTT broker did not accept all requested topics",
+    MqttFailureReason.REQUEST_FAILED: "Could not send MQTT status request",
+    MqttFailureReason.INITIAL_TIMEOUT: "Timed out waiting for the initial MQTT panel state",
+    MqttFailureReason.EARLY_DISCONNECT: "MQTT disconnected before the initial panel state",
+    MqttFailureReason.INVALID_PACKET: "Invalid MQTT packet",
+    MqttFailureReason.INVALID_RESPONSE: "Invalid MQTT panel connection response",
+    MqttFailureReason.INVALID_STATE: "Invalid MQTT panel state",
+    MqttFailureReason.UNEXPECTED_STATE: "Unexpected MQTT panel state",
+    MqttFailureReason.PANEL_REFUSED_OR_CLOSED: "MQTT panel connection refused or closed",
+    MqttFailureReason.RENEWAL_TIMEOUT: "Timed out renewing the MQTT panel connection",
+    MqttFailureReason.PROGRESS_CALLBACK: "MQTT progress callback failed",
+    MqttFailureReason.DIAGNOSTIC_CALLBACK: "MQTT diagnostic callback failed",
+    MqttFailureReason.SUBSCRIPTION_CALLBACK: "MQTT subscription callback failed",
+}
+
+
+class MqttRequestError(ArmMERequestError):
+    """MQTT watcher failure with a safe category and legacy text."""
+
+    def __init__(self, failure_reason: MqttFailureReason) -> None:
+        """Never use untrusted broker, packet or callback text as an error."""
+        if not isinstance(failure_reason, MqttFailureReason):
+            raise ValueError("Expected an MQTT failure reason")
+        self.failure_reason = failure_reason
+        super().__init__(_MQTT_MESSAGES[failure_reason])
+
+
 class MqttRefusalReason(StrEnum):
     """Safe, stable reasons for a refused MQTT connection, not an HTTPS login."""
 
@@ -56,12 +110,12 @@ _CONNACK_REFUSALS = {
 }
 
 
-class MqttConnectionRefusedError(ArmMERequestError):
+class MqttConnectionRefusedError(MqttRequestError):
     """A negative MQTT CONNACK. No credentials, client IDs or broker text."""
 
     def __init__(self, connack_code: int | None) -> None:
         """Keep the legacy message and only known MQTT 3.1.1 return codes."""
-        super().__init__("MQTT broker rejected the connection")
+        super().__init__(MqttFailureReason.CONNECTION_REFUSED)
         if type(connack_code) is int and connack_code in _CONNACK_REFUSALS:
             self.connack_code: int | None = connack_code
             self.reason = _CONNACK_REFUSALS[connack_code]
