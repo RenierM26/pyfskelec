@@ -28,6 +28,7 @@ from pyfskelec import (
     PanelIdentityError,
     PanelOpenNotSentError,
     PartitionStatus,
+    RefreshCredential,
     async_client,
     panel_inventory,
 )
@@ -75,6 +76,7 @@ class _Cloud:
         self.started = asyncio.Event()
         self.resume = asyncio.Event()
         self.now = 0
+        self.step = 0
 
     async def respond(self, request: web.Request) -> web.Response:
         path = request.path
@@ -105,6 +107,8 @@ class _Cloud:
             self.posts.append(await request.json())
         else:
             assert request.method == "GET"
+        if name not in ("Token", "Close"):
+            self.now += self.step
         if name == self.pause_at:
             self.started.set()
             await self.resume.wait()
@@ -566,6 +570,210 @@ async def test_cancel_with_failed_cleanup_preserves_guard(
         with pytest.raises(PanelSessionError, match="refusing"):
             await client.read_snapshot(_DEVICE, _CODE)
         assert cloud.calls == ["Token", "Open", "Close"]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["restore", "refresh", "automatic", "retry", "before_open", "during_read"],
+)
+@_run
+async def test_cancel_during_rotation(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Finish one rotating grant under the lock, but not the cancelled operation."""
+    restore = operation == "restore"
+    async with (
+        _server(monkeypatch, login=not restore) as (cloud, client),
+        asyncio.timeout(5),
+    ):
+        cloud.pause_at = "Token"
+        cloud.replies["Token"] = [
+            {"access_token": "replacement", "refresh_token": "rotated"}
+        ]
+        if operation in ("automatic", "before_open"):
+            cloud.now = 3570
+        if operation == "retry":
+            cloud.replies["list"] = [web.Response(status=401)]
+        if operation == "during_read":
+            cloud.replies["PartitionStatusAll"] = [web.Response(status=401)]
+
+        async def run() -> None:
+            if restore:
+                await client.login_refresh(RefreshCredential("fixture-refresh", None))
+            elif operation == "refresh":
+                await client.refresh()
+            elif operation in ("before_open", "during_read"):
+                await client.read_snapshot(_DEVICE, _CODE)
+            else:
+                await client.list_devices()
+
+        original = asyncio.create_task(run())
+        await cloud.started.wait()
+        original.cancel()
+        await asyncio.sleep(0)
+        original.cancel()
+        queued = asyncio.create_task(client.list_devices())
+        await asyncio.sleep(0)
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await original
+        await queued
+        assert client.export_refresh_credential() == RefreshCredential("rotated", None)
+        assert client.auth_diagnostics.refreshes == 1
+        expected = [] if restore else ["Token"]
+        if operation == "retry":
+            expected.append("list")
+        if operation == "during_read":
+            expected.extend(["Open", "PartitionStatusAll", "Token", "Close"])
+            assert cloud.auth[-2] == "Bearer replacement"
+        else:
+            expected.append("Token")
+        assert cloud.calls == [*expected, "list"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+        assert cloud.auth[-1] == "Bearer replacement"
+        assert cloud.grants[-1] == ("refresh_token", "fixture-refresh")
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+@_run
+async def test_cancel_during_unsuccessful_refresh(
+    monkeypatch: pytest.MonkeyPatch, *, rejected: bool
+) -> None:
+    """Retire only a definitively refused credential, even during cancellation."""
+    async with _server(monkeypatch) as (cloud, client), asyncio.timeout(5):
+        previous = client.export_refresh_credential()
+        assert previous is not None
+        cloud.pause_at = "Token"
+        cloud.replies["Token"] = [
+            web.json_response({"error": "invalid_grant"}, status=400)
+            if rejected
+            else web.Response(status=503)
+        ]
+        task = asyncio.create_task(client.refresh())
+        await cloud.started.wait()
+        task.cancel()
+        cloud.resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client.export_refresh_credential() == (None if rejected else previous)
+        assert client.auth_diagnostics.refreshes == 0
+        assert cloud.calls == ["Token", "Token"]
+
+
+@pytest.mark.parametrize("remaining", [30, 34, 300])
+@_run
+async def test_panel_budget_before_open(
+    monkeypatch: pytest.MonkeyPatch, remaining: int
+) -> None:
+    """Allow time for a slow scoped poll to close, without refreshing healthy grants."""
+    async with _server(monkeypatch, request_timeout=20) as (cloud, client):
+        cloud.now = 3600 - remaining
+        cloud.step = 5
+        cloud.replies["Token"] = [{"access_token": "renewed"}]
+        cloud.replies["PartitionStatusAll"] = [
+            [
+                {"Partition": n, "Alarmed": False, "AwayArmed": n == 7}
+                for n in range(1, 9)
+            ]
+        ]
+        cloud.replies["ZonePartitionStatus"] = [
+            [{"Zone": 1, "IsInPartition": True}]
+        ] * 2
+        batch = await client.read_panel(
+            _SCOPED, _CODE, capability=_inventory_cap(), partition=7
+        )
+        assert batch.primary.partition_available
+        assert not client.panel_session_pending(_DEVICE.device_id)
+        token = "renewed" if remaining < 300 else "fixture-token"
+        grants = 2 if remaining < 300 else 1
+        assert cloud.calls == [
+            *(["Token"] * grants),
+            "Open",
+            "PartitionStatusAll",
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ZoneStatus",
+            "ZonePartitionStatus",
+            "ComStatus",
+            "Close",
+        ]
+        assert cloud.auth[grants:] == [f"Bearer {token}"] * 8
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls[-5:] == _POLL
+
+
+@_run
+async def test_renew_during_slow_panel_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long poll needs fresh access before a later read, not a replay of Close."""
+    async with _server(monkeypatch, request_timeout=20) as (cloud, client):
+        cloud.now = 3600 - 64
+        cloud.step = 18
+        cloud.replies["Token"] = [{"access_token": "renewed"}]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls.count("Token") == 2
+        assert cloud.calls[1] == "Open"
+        assert [name for name in cloud.calls if name != "Token"] == _POLL
+        assert cloud.auth[-2:] == ["Bearer renewed"] * 2
+        assert not client.panel_session_pending(_DEVICE.device_id)
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@_run
+async def test_secondary_renewal_failure(
+    monkeypatch: pytest.MonkeyPatch, *, bulk: bool
+) -> None:
+    """A failed grant is not an absent secondary status or permission to retry."""
+    async with _server(monkeypatch, request_timeout=20) as (cloud, client):
+        cloud.now = 3600 - (55 if bulk else 50)
+        cloud.step = 5
+        rows = [
+            {"Partition": n, "Alarmed": False, "AwayArmed": n == 7} for n in range(1, 9)
+        ]
+        cloud.replies["PartitionStatusAll"] = [rows]
+        cloud.replies["PartitionStatus"] = [rows[6], rows[1]]
+        cloud.replies["Token"] = [web.Response(status=503)]
+        with pytest.raises(ArmMERequestError, match="503"):
+            await client.read_panel(
+                _SCOPED,
+                _CODE,
+                partition=7,
+                capability=_inventory_cap(bulk=bulk),
+                include_zone_assignments=False,
+            )
+        reads = ["PartitionStatusAll", "ZoneStatus"] if bulk else ["PartitionStatus"]
+        assert cloud.calls == ["Token", "Open", *reads, "Token", "Close"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+
+
+@_run
+async def test_panel_window_does_not_apply_to_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the ordinary account margin, even with a longer custom panel timeout."""
+    async with _server(monkeypatch, request_timeout=35) as (cloud, client):
+        cloud.now = 3600 - 65
+        await client.list_devices()
+        assert cloud.calls == ["Token", "list"]
+        cloud.replies["Token"] = [{"access_token": "renewed"}]
+        await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "list", "Token", *_POLL]
+
+
+@_run
+async def test_short_rotation_stops_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a valid rotation but decline Open if even the new budget is too short."""
+    async with _server(monkeypatch, request_timeout=20) as (cloud, client):
+        cloud.now = 3570
+        cloud.replies["Token"] = [
+            {"access_token": "new", "expires_in": 34, "refresh_token": "rotated"}
+        ]
+        with pytest.raises(ArmMERequestError, match="expires too soon"):
+            await client.read_snapshot(_DEVICE, _CODE)
+        assert cloud.calls == ["Token", "Token"]
+        assert not client.panel_session_pending(_DEVICE.device_id)
+        assert client.export_refresh_credential() == RefreshCredential("rotated", None)
 
 
 @_run

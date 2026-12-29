@@ -405,7 +405,12 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
         subscription.service(client, timeout, has_state=previous is not None)
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
-            previous = deepcopy(snapshot)
+            # ArmMEFeed replaces its internal state on each delta; _watch_armme
+            # copies it at the public boundary. A provisioned decoder can reuse
+            # or expose mutable data, so still isolate its comparison state.
+            previous = (
+                snapshot if subscription.session is not None else deepcopy(snapshot)
+            )
             yield snapshot
     return False
 

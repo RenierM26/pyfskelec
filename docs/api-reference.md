@@ -27,6 +27,9 @@ see [async HTTPS monitoring](#async-https-monitoring).
 
 An authenticated request refreshes an expiring token when a refresh token is
 available. A 401 on a status GET can trigger one refresh and retry.
+If that GET returns 401 again, both clients raise `ArmMEAuthError`.
+The synchronous `watch_panel` stops after cleanup rather than treating
+the refusal as a temporary outage and opening the panel again.
 Panel commands are not retried. Capabilities and action results accept JSON
 booleans and legacy integer 0/1 flags, not strings. Pass a real boolean
 to `set_zone_bypass`, including on the low-level API. Keep token bundles,
@@ -75,7 +78,11 @@ def resume(client, store):
 For the async client, await network methods, not the export or diagnostics.
 A refresh may rotate the secret **during any operation**, even if a later
 request fails. Check for changes after each operation, including error
-paths. Serialize updates and replace both fields atomically. If the response
+and cancellation paths. Async cancellation waits for a refresh exchange
+already in progress to finish within its request timeout. A valid rotation
+remains available for export. The cancelled operation does not continue,
+apart from required panel cleanup. A lost reply cannot be recovered this
+way. Serialize updates and replace both fields atomically. If the response
 omits or repeats a refresh token, its previous known deadline cannot be
 extended. A new token without a lifetime has an unknown deadline (`None`).
 A missing export on a fresh client after a transient failure is not a
@@ -234,7 +241,12 @@ each request, not the whole poll. There is no background task or timer.
   `get_device_capability(device_id)`, `get_device_properties(device_id)`,
   `get_device_realtime_properties(device_id)`
   and `refresh()`. Authentication and panel transactions are serialized.
-  When possible, expiring credentials are refreshed before a transaction.
+  Before Open and between panel operations the client checks for enough
+  access lifetime to make a request and still renew or Close. It reserves
+  the larger of 30 seconds and `2 * (timeout + 1)` seconds (42 seconds at
+  the default timeout, allowing for deadline rounding). Account lookups
+  keep the 30-second margin. A renewal failure stops the poll even on a
+  secondary partition. Close never waits on an additional token grant.
   A GET rejected with HTTP 401 can be retried once after refresh. The
   client never replays a dispatched Open or Close. For these POSTs the
   connection deadline is 90% of the total timeout to distinguish waiting
@@ -612,7 +624,9 @@ device's transport. See the [example](getting-started.md#watch-an-armme-mqtt-pan
   row; a connection acknowledgement or communicator data alone is not
   sufficient. Communicator-only mode waits for a recognized communicator
   value. Retained, malformed and unchanged state messages are ignored.
-  This is a stream of changes, not a complete inventory or an event log.
+  Both ArmME watchers isolate each delivered snapshot from the internal
+  state, including nested dictionaries. This is a stream of changes, not
+  a complete inventory or an event log.
 - **Startup diagnostics.** The first update on each connection includes
   `update.startup` (an `ArmMEMqttStartup`); subsequent updates have
   `startup=None`. If the first state times out, catch
