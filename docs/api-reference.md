@@ -548,9 +548,37 @@ HTTP responses, not by sending commands to a live alarm.
 ## MQTT status feeds
 
 Install `pyfskelec[mqtt]` and import from `pyfskelec.mqtt`. The base package
-does not depend on Paho MQTT. Both watchers are synchronous: keep consuming
+does not depend on Paho MQTT. All three watchers are synchronous: keep consuming
 updates in a worker thread, not on an event loop. Use `contextlib.closing`
 on early exit or set a `threading.Event` passed as `stop_event`.
+
+### MQTT broker refusals
+
+All three watchers raise `MqttConnectionRefusedError` when the broker
+refuses CONNECT. Catch it before `ArmMERequestError`, its parent. The
+message stays `MQTT broker rejected the connection` for existing callers.
+Use `exc.reason` (a `MqttRefusalReason` string enum) instead of parsing text.
+Both types are available from `pyfskelec` and `pyfskelec.mqtt`.
+
+| `exc.connack_code` (MQTT 3.1.1) | `exc.reason.value` | What the broker reported |
+| --- | --- | --- |
+| 1 | `unsupported_protocol` | MQTT version rejected |
+| 2 | `invalid_client_id` | Client identifier rejected |
+| 3 | `server_unavailable` | Broker unavailable |
+| 4 | `bad_credentials` | Username or password rejected |
+| 5 | `not_authorized` | Connection not allowed; not necessarily a bad password |
+| `None` | `unknown` | Unrecognized refusal; no broker text exposed |
+
+Only `server_unavailable` sets `exc.is_transient`. This is a hint for
+caller-managed backoff, **not** an automatic retry. A refused connection
+ends the stream even with `reconnect_delay` set. It sends no subscription,
+panel code or other publication. Transport errors, subscription denials
+and panel refusals remain separate failures.
+
+ArmME uses the account email and password on each new MQTT connection,
+not the HTTPS access or refresh token. A broker refusal is not an
+`ArmMEAuthError`. Do not clear an HTTPS session, repeat a password login,
+or retry a panel code because of it.
 
 ### ArmME MQTT
 

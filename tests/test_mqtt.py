@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 import re
+import socket
 import ssl
 from threading import Event
 import traceback
@@ -18,9 +19,12 @@ from paho.mqtt.reasoncodes import ReasonCode
 import pytest
 
 from pyfskelec import (
+    ArmMEAuthError,
     ArmMERequestError,
     ComStatus,
     DeviceSummary,
+    MqttConnectionRefusedError,
+    MqttRefusalReason,
     PanelSnapshot,
     ZoneStatus,
     mqtt as panel_mqtt,
@@ -1809,3 +1813,148 @@ def test_event_progress_on_failed_setup(broker_client: Mock, failure: str) -> No
     assert not seen[-1].settings_request_queued
     assert seen[-1].suback_accepted is (failure in ("callback", "request"))
     broker_client.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("watcher", ["panel", "events", "provisioned"])
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (1, MqttRefusalReason.UNSUPPORTED_PROTOCOL),
+        (2, MqttRefusalReason.INVALID_CLIENT_ID),
+        (3, MqttRefusalReason.SERVER_UNAVAILABLE),
+        (4, MqttRefusalReason.BAD_CREDENTIALS),
+        (5, MqttRefusalReason.NOT_AUTHORIZED),
+        (127, MqttRefusalReason.UNKNOWN),
+    ],
+)
+def test_mqtt_connack_refusals(
+    monkeypatch: pytest.MonkeyPatch, watcher: str, code: int, reason: MqttRefusalReason
+) -> None:
+    """Use real Paho packet parsing, including cases that never call on_connect."""
+    subscribed = Mock()
+    updates: Iterator[object]
+    if watcher == "events":
+        updates = panel_mqtt.watch_armme_events(
+            _HTTPS_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=_PIN,
+            on_subscribed=subscribed,
+            timeout=1,
+        )
+    elif watcher == "panel":
+        updates = watch_armme_panel(
+            _ARM_DEVICE,
+            email=_EMAIL,
+            password=_PASSWORD,
+            panel_code=_PIN,
+            reconnect_delay=0.001,
+            timeout=1,
+        )
+    else:
+        # An empty client ID exercises Paho's second suppressed CONNACK.
+        updates = watch_mqtt_panel(
+            _BROKER, (_TOPIC,), _decode, device_id=_DEVICE, timeout=1
+        )
+
+    local, broker = socket.socketpair()
+    with local, broker:
+        # Substitute only the socket below Paho's MQTT layer. No external I/O.
+        create = Mock(return_value=local)
+        monkeypatch.setattr(mqtt.Client, "_create_socket", create)
+        broker.settimeout(1)
+        broker.sendall(bytes([0x20, 2, 0, code]))
+        with pytest.raises(MqttConnectionRefusedError) as caught:
+            next(updates)
+        create.assert_called_once()
+        subscribed.assert_not_called()
+        # One small CONNECT, no subsequent SUBSCRIBE, PIN, or retry.
+        assert local.fileno() == -1
+        with broker.makefile("rb") as reader:
+            sent = reader.read()
+        assert sent[0] == 0x10 and len(sent) == 2 + sent[1]
+
+    err = caught.value
+    assert isinstance(err, ArmMERequestError)
+    assert not isinstance(err, ArmMEAuthError)
+    assert err.reason is reason
+    assert err.connack_code == (None if code == 127 else code)
+    assert err.is_transient is (code == 3)
+    assert str(err) == "MQTT broker rejected the connection"
+    details = repr((err, vars(err))) + "".join(traceback.format_exception(err))
+    for private in (_EMAIL, _PASSWORD, _PIN, "ua_98765_", _TOPIC, _BROKER.host):
+        assert private not in details
+
+
+@pytest.mark.parametrize("packet", [b"\x20\x01\x01", b"\x20\x02\x01\x01", b"\x30\x00"])
+def test_mqtt_protocol_error_is_not_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, packet: bytes
+) -> None:
+    """Never infer a broker rejection from a generic protocol error or invalid flags."""
+    local, broker = socket.socketpair()
+    with local, broker:
+        monkeypatch.setattr(mqtt.Client, "_create_socket", Mock(return_value=local))
+        broker.sendall(packet)
+        stream = watch_mqtt_panel(
+            _BROKER, (_TOPIC,), _decode, device_id=_DEVICE, timeout=1
+        )
+        with pytest.raises(ArmMERequestError) as caught:
+            next(stream)
+        assert not isinstance(caught.value, MqttConnectionRefusedError)
+
+
+@pytest.mark.parametrize("stage", ["subscribe", "panel"])
+def test_mqtt_later_denial_is_not_a_login_failure(
+    broker_client: Mock, stage: str
+) -> None:
+    """Distinguish a topic or panel refusal after a successful broker login."""
+    if stage == "subscribe":
+        _drive(
+            broker_client,
+            [
+                _step(lambda: _connected(broker_client)),
+                _step(lambda: _subscribed(broker_client, count=3, rejected=True)),
+            ],
+        )
+    else:
+        _drive(
+            broker_client,
+            [
+                *_start(broker_client),
+                _frame(broker_client, b'{"CON":{"STA":false,"ERR":5}}'),
+            ],
+        )
+    stream = watch_armme_panel(
+        _ARM_DEVICE, email=_EMAIL, password=_PASSWORD, panel_code=_PIN
+    )
+    with pytest.raises(ArmMERequestError) as caught:
+        next(stream)
+    assert not isinstance(caught.value, MqttConnectionRefusedError)
+    assert broker_client.publish.call_count == (0 if stage == "subscribe" else 3)
+    broker_client.connect.assert_called_once()
+
+
+def test_mqtt_refusal_never_forwards_arbitrary_callback_text(
+    broker_client: Mock,
+) -> None:
+    """Unknown callbacks expose neither broker-supplied text nor arbitrary identifiers."""
+    failure = Mock(is_failure=True, value=_PASSWORD)
+    _drive(
+        broker_client,
+        [
+            _step(
+                lambda: broker_client.on_connect(
+                    broker_client, None, None, failure, None
+                )
+            )
+        ],
+    )
+    stream = watch_mqtt_panel(_BROKER, (_TOPIC,), _decode, device_id=_DEVICE)
+    with pytest.raises(MqttConnectionRefusedError) as caught:
+        next(stream)
+    err = caught.value
+    assert err.reason is MqttRefusalReason.UNKNOWN
+    assert err.connack_code is None and not err.is_transient
+    assert _PASSWORD not in repr((err, vars(err)))
+    broker_client.subscribe.assert_not_called()
+    broker_client.publish.assert_not_called()

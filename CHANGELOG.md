@@ -4,6 +4,10 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+- Distinguish all five MQTT 3.1.1 broker refusals with a redacted
+  `MqttConnectionRefusedError`. Preserve the existing `ArmMERequestError`
+  catch and message, without adding retries or changing HTTPS authentication.
+
 - Track access and refresh expiry on both HTTPS clients. Resume an account
   with a caller-stored refresh credential, pick up rotations, and inspect
   secret-free grant diagnostics. Distinguish failed renewal from password

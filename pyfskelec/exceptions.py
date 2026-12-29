@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -33,6 +34,45 @@ class ArmMERefreshError(ArmMEAuthError):
 
 class ArmMERequestError(ArmMEError):
     """Raised when an API request fails or returns an invalid response."""
+
+
+class MqttRefusalReason(StrEnum):
+    """Safe, stable reasons for a refused MQTT connection, not an HTTPS login."""
+
+    UNSUPPORTED_PROTOCOL = "unsupported_protocol"
+    INVALID_CLIENT_ID = "invalid_client_id"
+    SERVER_UNAVAILABLE = "server_unavailable"
+    BAD_CREDENTIALS = "bad_credentials"
+    NOT_AUTHORIZED = "not_authorized"
+    UNKNOWN = "unknown"
+
+
+_CONNACK_REFUSALS = {
+    1: MqttRefusalReason.UNSUPPORTED_PROTOCOL,
+    2: MqttRefusalReason.INVALID_CLIENT_ID,
+    3: MqttRefusalReason.SERVER_UNAVAILABLE,
+    4: MqttRefusalReason.BAD_CREDENTIALS,
+    5: MqttRefusalReason.NOT_AUTHORIZED,
+}
+
+
+class MqttConnectionRefusedError(ArmMERequestError):
+    """A negative MQTT CONNACK. No credentials, client IDs or broker text."""
+
+    def __init__(self, connack_code: int | None) -> None:
+        """Keep the legacy message and only known MQTT 3.1.1 return codes."""
+        super().__init__("MQTT broker rejected the connection")
+        if type(connack_code) is int and connack_code in _CONNACK_REFUSALS:
+            self.connack_code: int | None = connack_code
+            self.reason = _CONNACK_REFUSALS[connack_code]
+        else:
+            self.connack_code = None
+            self.reason = MqttRefusalReason.UNKNOWN
+
+    @property
+    def is_transient(self) -> bool:
+        """Only server unavailability signals a temporary refusal; never retry here."""
+        return self.reason is MqttRefusalReason.SERVER_UNAVAILABLE
 
 
 class PanelIdentityError(ArmMERequestError):
