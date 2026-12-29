@@ -72,6 +72,19 @@ def _communicator_flags(data: dict[str, Any], name: str) -> list[bool]:
     return list(value)
 
 
+def _validate_refresh_token(value: object) -> None:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError("Invalid refresh credential")
+
+
+def _token_seconds(value: object) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 253402300799:
+        raise ValueError("Invalid token lifetime")
+    return value
+
+
 @dataclass
 class TokenBundle:
     """OAuth token bundle returned from the /Token endpoint."""
@@ -85,6 +98,7 @@ class TokenBundle:
     first_name: str | None = None
     user_role: str | None = None
     raw: dict[str, Any] | None = field(default=None, repr=False)
+    refresh_token_expires_in: int | None = None
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> TokenBundle:
@@ -100,16 +114,10 @@ class TokenBundle:
             raise ValueError("Unsupported token type")
 
         refresh_token = data.get("refresh_token")
-        if refresh_token is not None and (
-            not isinstance(refresh_token, str)
-            or (refresh_token and not refresh_token.strip())
-        ):
-            raise ValueError("Invalid refresh token")
+        if refresh_token not in (None, ""):
+            _validate_refresh_token(refresh_token)
 
-        raw_expiry = data.get("expires_in", 3600)
-        if type(raw_expiry) not in (int, str):
-            raise ValueError("Invalid token lifetime")
-        expires_in = int(raw_expiry)
+        expires_in = _token_seconds(data.get("expires_in", 3600))
         if expires_in <= 0:
             raise ValueError("Invalid token lifetime")
 
@@ -117,6 +125,11 @@ class TokenBundle:
             access_token=access_token,
             token_type=token_type,
             expires_in=expires_in,
+            refresh_token_expires_in=(
+                _token_seconds(data["refresh_token_expires_in"])
+                if "refresh_token_expires_in" in data
+                else None
+            ),
             refresh_token=refresh_token,
             client_id=data.get("as:client_id"),
             email=data.get("Email"),

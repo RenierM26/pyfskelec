@@ -12,6 +12,9 @@ see [async HTTPS monitoring](#async-https-monitoring).
 | Method | Result |
 | --- | --- |
 | `login_password(username, password, *, scope=None)` | `TokenBundle`, installed on the client after validation |
+| `login_refresh(credential)` | Exchange a saved `RefreshCredential` for a `TokenBundle` on a new client |
+| `export_refresh_credential()` | Current secret and absolute deadline, or `None`; no I/O |
+| `auth_diagnostics` | Immutable `AuthDiagnostics` snapshot; no I/O or secrets |
 | `refresh()` | Replaces the installed token only after a valid response and returns the new `TokenBundle` |
 | `list_devices()` | `list[DeviceSummary]` for the account |
 | `get_device_by_id(device_id)`, `get_device_by_serial(serial_no)` | Matching `DeviceSummary` or `None` |
@@ -36,6 +39,67 @@ successful discovery response cannot be parsed, `list_devices()` raises an
 reported by its one-based position; no partial list is returned. Both lookup
 methods propagate this error and return `None` only for a valid list with no
 matching device.
+
+### Resuming an HTTPS account
+
+Use a separate client and protected storage record per account and service.
+After a password login, call `client.export_refresh_credential()`. If it
+returns a credential, store only its `refresh_token` and `expires_at`
+together. Treat it as a password: `repr` hides the secret, serialization
+does not.
+Do not log it, include it in diagnostics or save the whole token response.
+The SDK does not write credentials to disk or automatically retry a password.
+
+On restart, construct a new client and restore the record from your secret
+store. For example, with application-provided storage and a sync client:
+
+```python
+from pyfskelec import ArmMERefreshError, RefreshCredential
+
+
+def resume(client, store):
+    token, deadline = store.load()
+    saved = RefreshCredential(token, deadline)
+    try:
+        client.login_refresh(saved)
+        return client.list_devices()
+    except ArmMERefreshError:
+        store.remove()
+        raise  # Ask for a new sign-in; do not replay a command.
+    finally:
+        latest = client.export_refresh_credential()
+        if latest is not None and latest != saved:
+            store.replace(latest.refresh_token, latest.expires_at)
+```
+
+For the async client, await network methods, not the export or diagnostics.
+A refresh may rotate the secret **during any operation**, even if a later
+request fails. Check for changes after each operation, including error
+paths. Serialize updates and replace both fields atomically. If the response
+omits or repeats a refresh token, its previous known deadline cannot be
+extended. A new token without a lifetime has an unknown deadline (`None`).
+A missing export on a fresh client after a transient failure is not a
+reason to erase the saved record. Recheck the expected account and device
+before using a restored login. MQTT still needs separate broker credentials.
+
+- Deadlines are UTC Unix seconds. `TokenBundle.refresh_token_expires_in`
+  reports the optional server lifetime in seconds, not a restart timer.
+  The SDK uses `.issued` when supplied, otherwise receipt time. It respects
+  the earlier of `expires_in` and `.expires` for access; if both are absent
+  it retains the one-hour default. A running client also checks elapsed
+  monotonic time. No background task is created.
+- An access token with at most 30 seconds left triggers renewal before a
+  new transaction. A refresh token with at most 120 seconds left is not
+  submitted, including on a 401 or explicit restore. If renewal is required
+  but unavailable, no panel Open is sent. An already opened session still
+  needs its normal Close. If renewal returns a token still inside the
+  access margin, the SDK keeps any rotation but stops the request with
+  `ArmMERequestError` rather than looping.
+- `client.auth_diagnostics` reports the last successful `last_grant_type`
+  (`password` or `refresh_token`), `access_expires_at`, `refresh_expires_at`,
+  `last_refresh_at`, and counts of successful `password_logins` and
+  `refreshes` on this client. Unknown timestamps are `None`. Failed attempts
+  do not overwrite the last successful snapshot or increment counters.
 
 ## Sessions and reads
 
@@ -164,7 +228,8 @@ an `aiohttp.ClientSession` without changing its default headers or closing
 it. Use one client per account on one event loop. The timeout applies to
 each request, not the whole poll. There is no background task or timer.
 
-- Await `login_password(username, password)`, then `list_devices()` or
+- Await `login_password(username, password)` or
+  [`login_refresh(credential)`](#resuming-an-https-account), then `list_devices()` or
   `get_device_by_id(device_id)`. The async client also supports
   `get_device_capability(device_id)`, `get_device_properties(device_id)`,
   `get_device_realtime_properties(device_id)`
@@ -836,6 +901,10 @@ assert comm.system_voltage == 12.7
 
 ## Errors
 
+- Catch `ArmMERefreshError` before its parent `ArmMEAuthError`. Its `reason`
+  is `missing`, `expired` (including the safety margin), or `rejected`
+  (explicit `invalid_grant`). A new login is needed, not necessarily a
+  different password. Transient token request failures are not refusals.
 - `ArmMEAuthError` means authentication is required or the token endpoint
   explicitly rejected credentials (`invalid_grant`). Ask for credentials again
   when they were rejected, not on every API error.

@@ -72,7 +72,15 @@ async def async_prepare_poll(home_assistant, username, password, device_id, pane
   Compare the code used for the attempt to the **current** stored code, since
   reconfiguration can complete while Open is in flight. Preserve an uncertain
   session regardless of any credential change.
-- Map rejected credentials (`ArmMEAuthError`) to `ConfigEntryAuthFailed`.
+- For [optional credential reuse](api-reference.md#resuming-an-https-account),
+  an integration can await `client.login_refresh(credential)` on a new client.
+  Keep the credential in protected account storage, not in diagnostics or
+  entity state. Capture rotations after setup, polls and commands, even on
+  failure. Do not replace a client that may still have an open panel session.
+  Only `client.auth_diagnostics` is intended for diagnostic output.
+- Catch `ArmMERefreshError` before `ArmMEAuthError` if distinguishing a
+  required sign-in from a rejected password. Map rejected credentials to
+  `ConfigEntryAuthFailed`. Never retry a password on a transport error.
   Catch `PanelSessionError` **before** `ArmMERequestError`: suspend panel
   access until the previous session is confirmed closed or expired. Do
   not recreate clients on each retry. For ordinary read failures, raise

@@ -21,6 +21,7 @@ from ._async_transport import (
     aiohttp,
     wifi_scan_trace,
 )
+from ._auth import AccountAuth, RefreshCredential
 from ._controls import (
     READ_DELAYS,
     ControlTarget,
@@ -142,7 +143,7 @@ async def _settle[T](task: asyncio.Task[T]) -> T:
         raise
 
 
-class AsyncArmMEClient:
+class AsyncArmMEClient(AccountAuth):
     """Borrow a ClientSession. Use one client per account; the caller schedules reads."""
 
     def __init__(
@@ -161,8 +162,7 @@ class AsyncArmMEClient:
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._interval = communicator_interval
         self._lock = asyncio.Lock()
-        self._token: TokenBundle | None = None
-        self._expiry = 0.0
+        super().__init__()
         self._sessions = PanelSessions()
         self._telemetry: dict[int, tuple[float, ComStatus]] = {}
 
@@ -199,21 +199,13 @@ class AsyncArmMEClient:
             payload,
         )
 
-    async def _authenticate(self, form: dict[str, str]) -> TokenBundle:
+    async def _authenticate(
+        self, form: dict[str, str], previous: RefreshCredential | None = None
+    ) -> TokenBundle:
         form.update(client_id=DEFAULT_CLIENT_ID, client_secret=DEFAULT_CLIENT_SECRET)
         status, data = await self._send("POST", "/Token", form=form)
-        if status == 401:
-            raise ArmMEAuthError("ArmME authentication rejected")
-        bundle = _parse_token_data(status, data)
-        if not bundle.refresh_token:
-            bundle.refresh_token = form.get("refresh_token")
-        try:
-            expiry = monotonic() + bundle.expires_in - 30
-        except OverflowError:
-            raise ArmMERequestError("Invalid token lifetime") from None
-        self._token = bundle
-        self._expiry = expiry
-        return bundle
+        bundle = _parse_token_data(status, data, refresh=previous is not None)
+        return self._install_token(bundle, monotonic(), previous)
 
     async def login_password(self, username: str, password: str) -> TokenBundle:
         """Sign in without retaining the password for automatic retries."""
@@ -224,23 +216,36 @@ class AsyncArmMEClient:
             self._telemetry.clear()
             return bundle
 
-    async def _refresh(self) -> TokenBundle:
-        if not self._token or not self._token.refresh_token:
-            raise ArmMEAuthError("No refresh token available")
-        return await self._authenticate(
-            {"grant_type": "refresh_token", "refresh_token": self._token.refresh_token}
-        )
+    async def login_refresh(self, credential: RefreshCredential) -> TokenBundle:
+        """Sign in on a new client using a caller-stored refresh credential."""
+        async with self._lock:
+            return await self._refresh(self._restore(credential))
+
+    async def _refresh(self, saved: RefreshCredential | None = None) -> TokenBundle:
+        with self._refresh_grant(monotonic(), saved) as previous:
+            return await self._authenticate(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": previous.refresh_token,
+                },
+                previous,
+            )
 
     async def refresh(self) -> TokenBundle:
         """Refresh credentials under the same lock as the panel transaction."""
         async with self._lock:
             return await self._refresh()
 
+    async def _renew_for_request(self) -> None:
+        await self._refresh()
+        # A valid grant can rotate the secret but leave too little time
+        # for the request. Keep the rotation and avoid a renewal loop.
+        if self._needs_refresh(monotonic()):
+            raise ArmMERequestError("Renewed access token expires too soon")
+
     async def _ensure_token(self) -> None:
-        if self._token is None:
-            raise ArmMEAuthError("Not authenticated")
-        if monotonic() >= self._expiry and self._token.refresh_token:
-            await self._refresh()
+        if self._needs_refresh(monotonic()):
+            await self._renew_for_request()
 
     async def _get(
         self, path: str, *, optional: bool = False, retry_on_401: bool = True
@@ -249,7 +254,7 @@ class AsyncArmMEClient:
         for attempt in range(2):
             if attempt:
                 # A refresh failure affects the whole session, even on an optional GET.
-                await self._refresh()
+                await self._renew_for_request()
             try:
                 status, data = await self._send("GET", path)
                 if status == 200:
