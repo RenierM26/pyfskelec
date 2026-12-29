@@ -8,7 +8,7 @@ import json
 from typing import Any, Literal
 
 from .exceptions import MqttFailureReason, MqttRequestError
-from .models import PartitionStatus, ZoneStatus
+from .models import DeviceSummary, PartitionStatus, ZoneStatus
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,6 +96,65 @@ class ArmMEMqttSnapshot:
     partitions: dict[int, MqttPartitionStatus] = field(default_factory=dict)
     zones: dict[int, MqttZoneStatus] = field(default_factory=dict)
     communicator: MqttCommunicatorStatus = field(default_factory=MqttCommunicatorStatus)
+
+
+type ArmMEMqttScope = Literal["assigned"] | tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PanelScope:
+    """Frozen account and selection boundary for one ArmME watcher."""
+
+    partitions: frozenset[int] | None
+    include_zones: bool
+
+    @classmethod
+    def resolve(
+        cls,
+        device: DeviceSummary,
+        requested: object,
+        *,
+        alongside_https: bool,
+    ) -> PanelScope | None:
+        """Bind a caller's selection to verified grants before connecting."""
+        if requested is None:
+            return None
+        if type(requested) is str and requested == "assigned":
+            access = device.partition_access
+            if not access or any(
+                type(row.partition) is int and row.partition == -1 for row in access
+            ):
+                return cls(None, not alongside_https)
+            numbers = frozenset(
+                row.partition
+                for row in access
+                if type(row.partition) is int and 1 <= row.partition <= 65535
+            )
+            if not numbers:
+                raise ValueError("No assigned MQTT partitions")
+            return cls(numbers, False)
+        if (
+            type(requested) is not tuple
+            or not requested
+            or any(
+                type(n) is not int
+                or not 1 <= n <= 65535
+                or not device.has_partition_access(n)
+                for n in requested
+            )
+            or len(set(requested)) != len(requested)
+        ):
+            raise ValueError("Expected 'assigned' or distinct assigned MQTT partitions")
+        return cls(frozenset(requested), False)
+
+    def apply(self, snapshot: ArmMEMqttSnapshot) -> ArmMEMqttSnapshot:
+        """Never infer panel zone membership from unscoped MQTT indices."""
+        if self.include_zones:
+            return snapshot
+        rows = snapshot.partitions
+        if self.partitions is not None:
+            rows = {n: row for n, row in rows.items() if n in self.partitions}
+        return replace(snapshot, partitions=rows, zones={})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -376,7 +435,9 @@ class ArmMEFeed:
         wait_for_panel: bool = True,
         include_sim_suffix: bool = False,
         diagnostic_topics: tuple[ArmMEMqttTopic, ...] = (),
+        scope: PanelScope | None = None,
     ) -> None:
+        self._scope = scope
         self._include_sim_suffix = include_sim_suffix is True
         self._snapshot = ArmMEMqttSnapshot(device_id)
         self.panel_replies = 0
@@ -422,6 +483,10 @@ class ArmMEFeed:
                     self.panel_acknowledgements += 1
                 if data.get("PST") or data.get("ZST") or acknowledged:
                     self.panel_replies += 1
+                # Count even a duplicate or out-of-scope reply for the session,
+                # but only cache and compare what the watcher may deliver.
+                if self._scope is not None:
+                    new = self._scope.apply(new)
             elif topic.endswith("/Status"):
                 new = replace(old, communicator=_status(old.communicator, data))
             else:

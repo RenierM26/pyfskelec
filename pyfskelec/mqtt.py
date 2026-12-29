@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -19,6 +19,7 @@ from ._armme_mqtt import (
     DIAGNOSTIC_TOPICS,
     ArmMEFeed,
     ArmMEMqttDiagnostic,
+    ArmMEMqttScope,
     ArmMEMqttSnapshot,
     ArmMEMqttStartup,
     ArmMEMqttTopic,
@@ -27,6 +28,7 @@ from ._armme_mqtt import (
     MqttCommunicatorStatus,
     MqttPartitionStatus,
     MqttZoneStatus,
+    PanelScope,
 )
 from .exceptions import (
     ArmMERequestError,
@@ -51,6 +53,7 @@ __all__ = [
     "ArmMEMqttDiagnostic",
     "ArmMEMqttEventOptions",
     "ArmMEMqttInitialTimeout",
+    "ArmMEMqttScope",
     "ArmMEMqttSnapshot",
     "ArmMEMqttStartup",
     "ArmMEMqttTopic",
@@ -65,6 +68,7 @@ __all__ = [
     "MqttRequestError",
     "MqttZoneStatus",
     "armme_mqtt_serial",
+    "resolve_armme_mqtt_device",
     "watch_armme_events",
     "watch_armme_panel",
     "watch_mqtt_panel",
@@ -113,6 +117,7 @@ class ArmMEMqttEventOptions:
     )
     wildcard: Literal["+", "#"] | None = None
     request_settings: bool = False
+    partitions: ArmMEMqttScope | None = None
 
     def __post_init__(self) -> None:
         if self.on_progress is not None and not callable(self.on_progress):
@@ -128,6 +133,7 @@ class ArmMEMqttEventOptions:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _ArmMEOptions:
+    scope: PanelScope | None = None
     on_diagnostic: Callable[[ArmMEMqttDiagnostic], None] | None = None
     on_subscribed: Callable[[ArmMEMqttStartup], None] | None = None
     events: ArmMEMqttEventOptions = field(default_factory=ArmMEMqttEventOptions)
@@ -427,6 +433,17 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             break
         if not subscription.ready:
             continue
+        if (
+            previous is None
+            and not subscription.listening
+            and subscription.session is not None
+            and subscription.session.options.scope is not None
+            and subscription.startup is not None
+            and monotonic() >= deadline
+        ):
+            # A blocking poll or callback can cross the deadline. Do not
+            # send a late PIN or let a late eligible row revive startup.
+            raise ArmMEMqttInitialTimeout(subscription.startup)
         subscription.service(client, timeout, has_state=previous is not None)
         snapshot, subscription.latest = subscription.latest, None
         if snapshot is not None and snapshot != previous:
@@ -578,13 +595,46 @@ def armme_mqtt_serial(
         or device.enabled is not True
         or type(device.device_id) is not int
         or device.device_id < 1
-        or not isinstance(device.serial_no, str)
-        or not device.serial_no.isascii()
-        or not device.serial_no.isdecimal()
     ):
         return None
-    serial = device.serial_no.lstrip("0")
-    return serial if serial and len(serial) <= 19 else None
+    return _broker_serial(device.serial_no)
+
+
+def _broker_serial(serial: str) -> str | None:
+    if not isinstance(serial, str) or not serial.isascii() or not serial.isdecimal():
+        return None
+    key = serial.lstrip("0")
+    return key if key and len(key) <= 19 else None
+
+
+def resolve_armme_mqtt_device(
+    devices: Iterable[DeviceSummary],
+    device_id: int,
+    serial: str,
+    *,
+    alongside_https: bool = False,
+) -> DeviceSummary | None:
+    """Resolve one exact device against the complete authenticated inventory.
+
+    Require an unchanged raw serial and unique ID. All routes share the
+    same broker namespace, including disabled and otherwise ineligible rows.
+    """
+    key = _broker_serial(serial)
+    if type(device_id) is not int or device_id < 1 or key is None:
+        return None
+    match = None
+    for device in devices:
+        if device.device_id != device_id and _broker_serial(device.serial_no) != key:
+            continue
+        if (
+            match is not None
+            or device.device_id != device_id
+            or device.serial_no != serial
+            or armme_mqtt_serial(device, alongside_https=alongside_https) != key
+        ):
+            return None
+        match = device
+    return match
 
 
 def _armme_broker(
@@ -708,6 +758,7 @@ def watch_armme_panel(  # noqa: PLR0913
     reconnect_delay: float | None = None,
     stop_event: Event | None = None,
     include_sim_suffix: bool = False,
+    partitions: ArmMEMqttScope | None = None,
     on_progress: Callable[[ArmMEMqttStartup], None] | None = None,
     on_diagnostic: Callable[[ArmMEMqttDiagnostic], None] | None = None,
     diagnostic_topics: tuple[ArmMEMqttTopic, ...] | None = None,
@@ -722,6 +773,8 @@ def watch_armme_panel(  # noqa: PLR0913
     The first update per connection and ArmMEMqttInitialTimeout expose a
     redacted startup summary. The first update also carries initial_deadline,
     the monotonic deadline set just after connect, for local state filtering.
+    Pass partitions="assigned" or a tuple of granted partitions to scope
+    state and the first-state deadline. None preserves the raw feed.
     Pass on_progress for live reports, including pending renewals and
     valid panel replies without new state. Counts reset on reconnect.
     Pass on_diagnostic to passively observe Settings,
@@ -744,6 +797,7 @@ def watch_armme_panel(  # noqa: PLR0913
         options=_ArmMEOptions(
             on_diagnostic=on_diagnostic,
             events=ArmMEMqttEventOptions(on_progress=on_progress),
+            scope=PanelScope.resolve(device, partitions, alongside_https=False),
         ),
     )
 
@@ -771,11 +825,13 @@ def watch_armme_events(
 
     options.on_progress receives cumulative, redacted counts on the reader
     thread, including ignored messages and observed positive CON replies.
+    options.partitions scopes panel rows, never the SUBACK readiness signal.
     A serial-scoped wildcard never enables decoding extra topics. A single
     settings read requires an opted-in Settings diagnostic callback.
     """
     if options is not None and type(options) is not ArmMEMqttEventOptions:
         raise ValueError("Expected ArmMEMqttEventOptions")
+    options = options or ArmMEMqttEventOptions()
     if not callable(on_subscribed):
         raise ValueError("ArmME events require an on_subscribed callback")
     yield from _watch_armme(
@@ -790,7 +846,8 @@ def watch_armme_events(
         options=_ArmMEOptions(
             on_diagnostic=on_diagnostic,
             on_subscribed=on_subscribed,
-            events=options or ArmMEMqttEventOptions(),
+            events=options,
+            scope=PanelScope.resolve(device, options.partitions, alongside_https=True),
         ),
     )
 
@@ -808,6 +865,8 @@ def _watch_armme(
     options: _ArmMEOptions,
 ) -> Generator[ArmMEMqttUpdate]:
     on_diagnostic = options.on_diagnostic
+    if options.scope is not None and panel_code is None:
+        raise ValueError("A partition scope requires panel monitoring")
     if type(include_sim_suffix) is not bool:
         raise ValueError("include_sim_suffix must be a boolean")
     if on_diagnostic is None and diagnostic_topics is not None:
@@ -837,6 +896,7 @@ def _watch_armme(
             wait_for_panel=options.on_subscribed is None,
             include_sim_suffix=include_sim_suffix,
             diagnostic_topics=selected,
+            scope=options.scope,
         )
         session = _ArmMESession(feed, panel_code, options)
         subscription = _Subscription(
