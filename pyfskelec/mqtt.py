@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
-from contextlib import closing, suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 import json
@@ -13,7 +13,7 @@ import string
 import struct
 from threading import TIMEOUT_MAX, Event
 from time import monotonic
-from typing import Literal
+from typing import Literal, cast
 
 from ._armme_mqtt import (
     DIAGNOSTIC_TOPICS,
@@ -28,12 +28,12 @@ from ._armme_mqtt import (
     MqttPartitionStatus,
     MqttZoneStatus,
 )
-from .exceptions import ArmMERequestError
+from .exceptions import ArmMERequestError, MqttConnectionRefusedError, MqttRefusalReason
 from .models import DeviceSummary, PanelSnapshot, PanelStateUpdate
 
 try:
     from paho.mqtt import client as mqtt
-    from paho.mqtt.enums import CallbackAPIVersion
+    from paho.mqtt.enums import CallbackAPIVersion, ConnackCode, MQTTErrorCode
     from paho.mqtt.properties import Properties
     from paho.mqtt.reasoncodes import ReasonCode
 except ModuleNotFoundError as error:
@@ -52,13 +52,23 @@ __all__ = [
     "MqttBroker",
     "MqttCommunicatorSettings",
     "MqttCommunicatorStatus",
+    "MqttConnectionRefusedError",
     "MqttPartitionStatus",
+    "MqttRefusalReason",
     "MqttZoneStatus",
     "armme_mqtt_serial",
     "watch_armme_events",
     "watch_armme_panel",
     "watch_mqtt_panel",
 ]
+
+# Callback API v2 uses MQTT 5 reason numbers even on a 3.1.1 connection.
+# Reverse Paho's public conversion, never its human-readable error text.
+_CONNACK_CODES = {
+    mqtt.convert_connack_rc_to_reason_code(code).value: int(code)
+    for code in ConnackCode
+    if code != ConnackCode.CONNACK_ACCEPTED
+}
 
 _LOOP_INTERVAL = 0.25
 _PANEL_RENEW_AFTER = 170.0  # ArmME 5.2.9 checkMQTTPanelConnectionLifeCycle
@@ -127,7 +137,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
     session: _ArmMESession | None = field(default=None, repr=False)
     mid: int | None = None
     ready: bool = False
-    error: str | None = None
+    error: ArmMERequestError | None = None
     latest: State | None = None
     startup: ArmMEMqttStartup | None = None
     listening: bool = False
@@ -146,7 +156,9 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             try:
                 notify(self.startup)
             except Exception:
-                self.error = self.error or "MQTT progress callback failed"
+                self.error = self.error or ArmMERequestError(
+                    "MQTT progress callback failed"
+                )
 
     def service(self, client: mqtt.Client, timeout: float, *, has_state: bool) -> None:
         """Run ArmME startup and renewals only after the entire SUBACK."""
@@ -169,7 +181,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
                 )
                 self._progress()
         if self.error:
-            raise ArmMERequestError(self.error)
+            raise self.error
         # SUBACK and queueing are not a synthetic snapshot or a PIN receipt.
         notify = session.options.on_subscribed
         if self.startup is not None and notify is not None:
@@ -188,7 +200,9 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
         _properties: Properties | None,
     ) -> None:
         if reason.is_failure:
-            self.error = "MQTT broker rejected the connection"
+            value = getattr(reason, "value", None)
+            code = _CONNACK_CODES.get(value) if type(value) is int else None
+            self.error = MqttConnectionRefusedError(code)
             return
         if self.startup is not None:
             self.startup = replace(self.startup, connack_accepted=True)
@@ -197,7 +211,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
                 return
         rc, self.mid = client.subscribe([(topic, self.qos) for topic in self.filters])
         if rc != mqtt.MQTT_ERR_SUCCESS or self.mid is None:
-            self.error = "MQTT subscription could not be requested"
+            self.error = ArmMERequestError("MQTT subscription could not be requested")
 
     def subscribed(
         self,
@@ -212,7 +226,9 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
         if len(reasons) != len(self.filters) or any(
             reason.is_failure for reason in reasons
         ):
-            self.error = "MQTT broker did not accept all requested topics"
+            self.error = ArmMERequestError(
+                "MQTT broker did not accept all requested topics"
+            )
             return
         self.ready = True
         if self.startup is not None:
@@ -266,7 +282,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
                 return diagnostic
             snapshot = self.decode(topic, payload)
         except (KeyError, TypeError, ValueError):
-            self.error = "Invalid MQTT panel state"
+            self.error = ArmMERequestError("Invalid MQTT panel state")
             return None
         if self.session is not None and (report := self.startup) is not None:
             acknowledgements = self.session.feed.panel_acknowledgements
@@ -293,7 +309,7 @@ class _Subscription[State: (PanelSnapshot, ArmMEMqttSnapshot)]:
             session.options.on_diagnostic(diagnostic)
         except Exception:
             # Do not let a callback exception escape through Paho's logger.
-            self.error = "MQTT diagnostic callback failed"
+            self.error = ArmMERequestError("MQTT diagnostic callback failed")
 
 
 def _configure(broker: MqttBroker, timeout: float, *, websockets: bool) -> mqtt.Client:
@@ -349,6 +365,11 @@ def _poll(client: mqtt.Client, timeout: float) -> bool:
         return client.loop(timeout=timeout) == mqtt.MQTT_ERR_SUCCESS
     except OSError:
         return False
+    except struct.error:
+        # Paho 2.1 can raise while parsing a malformed packet. This is
+        # neither a broker refusal nor a signal to replay credentials.
+        pass
+    raise ArmMERequestError("Invalid MQTT packet")
 
 
 def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
@@ -369,7 +390,7 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
         connected = _poll(client, wait)
         # A stop requested during the blocking read must not erase its outcome.
         if subscription.error is not None:
-            raise ArmMERequestError(subscription.error)
+            raise subscription.error
         if not connected:
             if previous is None and not subscription.listening:
                 raise ArmMERequestError(
@@ -387,6 +408,53 @@ def _updates[State: (PanelSnapshot, ArmMEMqttSnapshot)](
             previous = deepcopy(snapshot)
             yield snapshot
     return False
+
+
+@contextmanager
+def _observe_connack[State: (PanelSnapshot, ArmMEMqttSnapshot)](
+    client: mqtt.Client, subscription: _Subscription[State]
+) -> Iterator[None]:
+    """Catch two refusals Paho 2.x consumes without calling on_connect."""
+    # With reconnect_on_failure=False, Paho suppresses code 1 (downgrade)
+    # and code 2 for an empty client ID (regeneration). Neither fallback is
+    # safe to enable. Observe only this client's handler before Paho clears
+    # the packet. If internals change, never infer a refusal from a generic
+    # protocol error. The public callback handles all other refusals.
+    name = "_handle_connack"
+    handler = getattr(client, name, None)
+    attributes = getattr(client, "__dict__", None)
+    if (
+        not callable(handler)
+        or not isinstance(getattr(client, "_in_packet", None), dict)
+        or not isinstance(attributes, dict)
+        or name in attributes
+    ):
+        yield
+        return
+
+    def observe() -> MQTTErrorCode:
+        result = cast(MQTTErrorCode, handler())
+        if (
+            result == mqtt.MQTT_ERR_PROTOCOL
+            and subscription.mid is None
+            and subscription.error is None
+        ):
+            frame = getattr(client, "_in_packet", None)
+            if (
+                isinstance(frame, dict)
+                and frame.get("command") == mqtt.CONNACK
+                and frame.get("remaining_length") == 2
+            ):
+                body = frame.get("packet")
+                if body in (b"\x00\x01", b"\x00\x02"):
+                    subscription.error = MqttConnectionRefusedError(body[1])
+        return result
+
+    setattr(client, name, observe)
+    try:
+        yield
+    finally:
+        delattr(client, name)
 
 
 def _stream[State: (PanelSnapshot, ArmMEMqttSnapshot)](
@@ -407,7 +475,8 @@ def _stream[State: (PanelSnapshot, ArmMEMqttSnapshot)](
     client.on_message = subscription.message
     try:
         _connect(client, broker, keepalive=60 if websockets else 30)
-        disconnected = yield from _updates(client, subscription, stop, timeout)
+        with _observe_connack(client, subscription):
+            disconnected = yield from _updates(client, subscription, stop, timeout)
     finally:
         with suppress(OSError):
             client.disconnect()
