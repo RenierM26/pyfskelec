@@ -4,6 +4,8 @@ For earlier versions, see [GitHub Releases](https://github.com/RenierM26/pyfskel
 
 ## Unreleased
 
+## [0.3.12](https://github.com/RenierM26/pyfskelec/releases/tag/0.3.12) — 2026-12-29
+
 - Preserve rotated HTTPS credentials when an async refresh is cancelled.
   Check access lifetime before Open and between async panel operations
   to leave time for cleanup. A status GET still refused after one refresh
